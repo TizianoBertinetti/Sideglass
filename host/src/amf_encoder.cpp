@@ -268,6 +268,7 @@ bool AmfH264Encoder::encode(ID3D11Texture2D* input, int64_t pts_100ns, bool forc
         if (r != AMF_INPUT_FULL) break;
         amf::AMFDataPtr stale;
         if (encoder_->QueryOutput(&stale) == AMF_OK && stale) {
+            if (late_outputs_ > 0) --late_outputs_;
             force_next_idr_ = true; // discarded frame may have been a reference
         }
         std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -275,15 +276,32 @@ bool AmfH264Encoder::encode(ID3D11Texture2D* input, int64_t pts_100ns, bool forc
     if (r != AMF_OK && r != AMF_NEED_MORE_INPUT) return false;
 
     amf::AMFDataPtr data;
+    bool dropped_late = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    while (!data) {
-        r = encoder_->QueryOutput(&data);
-        if (r == AMF_OK && data) break;
+    for (;;) {
+        amf::AMFDataPtr got;
+        r = encoder_->QueryOutput(&got);
+        if (r == AMF_OK && got) {
+            if (late_outputs_ > 0) {
+                // Output of an earlier frame we already gave up on (no B-frames: outputs come in order).
+                --late_outputs_;
+                dropped_late = true;
+                continue;
+            }
+            data = got;
+            break;
+        }
         if (r != AMF_REPEAT && r != AMF_NEED_MORE_INPUT) return false;
         if (std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     if (!data) {
+        ++late_outputs_;
+        force_next_idr_ = true;
+        return false;
+    }
+    if (dropped_late) {
+        // This frame references the one we discarded: drop it too and restart from an IDR.
         force_next_idr_ = true;
         return false;
     }
@@ -293,22 +311,21 @@ bool AmfH264Encoder::encode(ID3D11Texture2D* input, int64_t pts_100ns, bool forc
 
     const auto* bytes = static_cast<const uint8_t*>(buffer->GetNative());
     const size_t size = buffer->GetSize();
+    if (!bytes || size == 0) return false;
     out.assign(bytes, bytes + size);
-    if (need_idr && !out.empty()) {
-        force_next_idr_ = false;
-    }
 
     amf_int64 type = -1;
-    if (is_hevc) {
-        if (buffer->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
-            is_idr = (type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR);
-        }
-    } else {
-        if (buffer->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
-            is_idr = (type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR);
-        }
+    const bool type_known = is_hevc
+        ? buffer->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type) == AMF_OK
+        : buffer->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK;
+    if (type_known) {
+        is_idr = is_hevc ? (type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR)
+                         : (type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR);
     }
-    return !out.empty();
+    // Only an IDR that actually came out satisfies the request (if the driver doesn't report the
+    // type, trust the forced picture type so we don't emit IDRs forever).
+    if (is_idr || (!type_known && need_idr)) force_next_idr_ = false;
+    return true;
 }
 
 bool AmfH264Encoder::set_bitrate(uint32_t bps) {

@@ -1150,14 +1150,17 @@ void serve_client(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - start_time).count() / 100;
                     bool is_idr = false;
                     auto access_unit = buffer_pool.acquire();
+                    // Consume the request before encoding: a request that arrives during encode()
+                    // stays set instead of being wiped by the store(false) afterwards.
+                    if (force_idr) keyframe_requested.store(false, std::memory_order_release);
                     const bool got = pipeline.encoder->encode(
                         input, pts_100ns, force_idr, access_unit, is_idr);
                     const auto t3 = Clock::now();
                     if (got && !access_unit.empty()) {
                         produced = true;
-                        if (force_idr) {
-                            keyframe_requested.store(false, std::memory_order_release);
-                            last_idr = t3;
+                        if (force_idr) last_idr = t3;
+                        if (force_idr && !is_idr) {
+                            keyframe_requested.store(true, std::memory_order_release); // retry
                         }
                         const double enc_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
                         s.sum_conv += std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -1179,6 +1182,7 @@ void serve_client(
                         if (!use_udp) last_tcp_send = t3;
                     } else {
                         buffer_pool.release(std::move(access_unit));
+                        if (force_idr) keyframe_requested.store(true, std::memory_order_release);
                     }
                 }
                 if (!produced) {

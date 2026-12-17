@@ -36,6 +36,9 @@ private:
     std::string name_ = "AMD AMF H.264";
     amf::AMF_SURFACE_FORMAT input_format_ = amf::AMF_SURFACE_NV12;
     bool force_next_idr_ = false;
+    // Frames submitted whose output we gave up waiting for: their outputs are still queued in
+    // AMF and must be discarded, or every later call would return the previous frame.
+    int late_outputs_ = 0;
 };
 
 } // namespace twinscreen
