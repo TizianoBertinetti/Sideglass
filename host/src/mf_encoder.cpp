@@ -349,7 +349,12 @@ bool MfH264Encoder::drain_one_output(std::vector<uint8_t>& out_access_unit, bool
     BYTE* data = nullptr;
     DWORD max_len = 0;
     DWORD cur_len = 0;
-    if (SUCCEEDED(contiguous->Lock(&data, &max_len, &cur_len)) && cur_len > 0) {
+    if (FAILED(contiguous->Lock(&data, &max_len, &cur_len))) return false;
+    if (cur_len == 0) {
+        contiguous->Unlock();
+        return false;
+    }
+    {
         out_access_unit.resize(cur_len);
         std::memcpy(out_access_unit.data(), data, cur_len);
         contiguous->Unlock();
@@ -384,7 +389,6 @@ bool MfH264Encoder::drain_one_output(std::vector<uint8_t>& out_access_unit, bool
         }
         return true;
     }
-    return false;
 }
 
 bool MfH264Encoder::set_bitrate(uint32_t bps) {
@@ -482,7 +486,8 @@ bool MfH264Encoder::encode(
         MediaEventType type = MEUnknown;
         if (!wait_event(type, 100)) {
             // Output of this frame didn't arrive in time; drain it on the next call and request IDR.
-            pending_need_input_ = false;
+            // Keep pending_need_input_ as is: if NeedInput already arrived, the MFT won't send it
+            // again, and clearing it would block every later encode() forever.
             request_keyframe();
             return false;
         }
