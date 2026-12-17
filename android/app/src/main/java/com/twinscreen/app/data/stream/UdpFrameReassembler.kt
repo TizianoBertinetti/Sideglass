@@ -1,0 +1,295 @@
+package com.twinscreen.app.data.stream
+
+/**
+ * Reassembles fragmented H.264 / HEVC Access Units sent over UDP datagrams,
+ * with single-loss recovery per [FEC_GROUP_SIZE] via XOR parity packets and
+ * a 2-slot sliding window so out-of-order packets between consecutive frames
+ * (N and N+1) do not drop frame N prematurely.
+ */
+class UdpFrameReassembler(
+    initialCapacity: Int = 512 * 1024,
+) {
+    companion object {
+        const val UDP_MAGIC_0: Byte = 0x54 // 'T'
+        const val UDP_MAGIC_1: Byte = 0x57 // 'W'
+        const val UDP_HEADER_SIZE = 20
+        const val UDP_MAX_PAYLOAD = 1360
+        const val FLAG_KEYFRAME = 0x01
+        const val FLAG_FEC_PARITY = 0x02
+        const val FEC_GROUP_SIZE = 6
+        const val MAX_FRAME_SIZE = 8 * 1024 * 1024
+    }
+
+    sealed interface ReassemblyResult {
+        data object Incomplete : ReassemblyResult
+        data object FrameDropped : ReassemblyResult
+        class Complete(
+            val data: ByteArray,
+            val size: Int,
+            val isKeyFrame: Boolean,
+            val hadGap: Boolean = false,
+        ) : ReassemblyResult
+    }
+
+    private class FrameSlot(initialCapacity: Int) {
+        var buffer = ByteArray(initialCapacity)
+        var receivedFrags = BooleanArray(256)
+        var parityBuf = ByteArray(64 * UDP_MAX_PAYLOAD)
+        var receivedParity = BooleanArray(64)
+        var frameId: Long = -1L
+        var fragCount: Int = 0
+        var groupCount: Int = 0
+        var frameSize: Int = 0
+        var flags: Int = 0
+        var receivedCount: Int = 0
+
+        fun isActive(): Boolean = frameId != -1L
+
+        fun reset() {
+            frameId = -1L
+            receivedCount = 0
+        }
+
+        fun start(
+            id: Long,
+            fCount: Int,
+            gCount: Int,
+            fSize: Int,
+            baseFlags: Int,
+        ) {
+            if (fSize > buffer.size) buffer = ByteArray(fSize)
+            if (fCount > receivedFrags.size) {
+                receivedFrags = BooleanArray(fCount)
+            } else {
+                receivedFrags.fill(false, 0, fCount)
+            }
+            if (gCount > receivedParity.size) {
+                receivedParity = BooleanArray(gCount)
+                parityBuf = ByteArray(gCount * UDP_MAX_PAYLOAD)
+            } else {
+                receivedParity.fill(false, 0, gCount)
+            }
+            frameId = id
+            fragCount = fCount
+            groupCount = gCount
+            frameSize = fSize
+            flags = baseFlags
+            receivedCount = 0
+        }
+    }
+
+    private val slots = Array(2) { FrameSlot(initialCapacity) }
+    private var lastCompletedFrameId: Long = -1L
+    private var fecRecoveredCount: Int = 0
+    private var lostFrames: Int = 0
+
+    /** Send timestamp of the last accepted datagram (feeds [NetworkDelayEstimator]). */
+    var lastSendTsUs: Int = 0
+        private set
+    var lastPacketAccepted: Boolean = false
+        private set
+
+    private fun isOlderOrEqual(a: Long, b: Long): Boolean = (a.toInt() - b.toInt()) <= 0
+    private fun isStrictlyOlder(a: Long, b: Long): Boolean = (a.toInt() - b.toInt()) < 0
+
+    fun onDatagram(packet: ByteArray, length: Int): ReassemblyResult {
+        lastPacketAccepted = false
+        if (length <= UDP_HEADER_SIZE || length > packet.size) {
+            return ReassemblyResult.Incomplete
+        }
+        if (packet[0] != UDP_MAGIC_0 || packet[1] != UDP_MAGIC_1) {
+            return ReassemblyResult.Incomplete
+        }
+
+        val flags = packet[2].toInt() and 0xFF
+        val isFecParity = (flags and FLAG_FEC_PARITY) != 0
+        val frameId = readBe32Unsigned(packet, 4)
+        val indexField = readBe16Unsigned(packet, 8)
+        val fragCount = readBe16Unsigned(packet, 10)
+        val frameSizeLong = readBe32Unsigned(packet, 12)
+
+        if (fragCount <= 0 || frameSizeLong <= 0L || frameSizeLong > MAX_FRAME_SIZE) {
+            return ReassemblyResult.Incomplete
+        }
+        val frameSize = frameSizeLong.toInt()
+        val groupCount = (fragCount + FEC_GROUP_SIZE - 1) / FEC_GROUP_SIZE
+
+        if (isFecParity) {
+            if (indexField >= groupCount) return ReassemblyResult.Incomplete
+        } else {
+            if (indexField >= fragCount) return ReassemblyResult.Incomplete
+        }
+
+        // Ignore stale datagrams from already-completed or older evicted frames (modular 32-bit)
+        if (lastCompletedFrameId >= 0L && isOlderOrEqual(frameId, lastCompletedFrameId)) {
+            return ReassemblyResult.Incomplete
+        }
+
+        val payloadLen = length - UDP_HEADER_SIZE
+        if (isFecParity) {
+            if (payloadLen != UDP_MAX_PAYLOAD) {
+                return ReassemblyResult.Incomplete
+            }
+        } else {
+            val offset = indexField * UDP_MAX_PAYLOAD
+            if (offset < 0 || offset + payloadLen > frameSize) {
+                return ReassemblyResult.Incomplete
+            }
+        }
+
+        var slot = slots.firstOrNull { it.frameId == frameId }
+        var droppedOlder = false
+
+        if (slot == null) {
+            val freeSlot = slots.firstOrNull { !it.isActive() }
+            if (freeSlot != null) {
+                slot = freeSlot
+                slot.start(frameId, fragCount, groupCount, frameSize, flags and FLAG_KEYFRAME)
+            } else {
+                // Evict the oldest active slot
+                val oldest = if (isOlderOrEqual(slots[0].frameId, slots[1].frameId)) slots[0] else slots[1]
+                if (isStrictlyOlder(frameId, oldest.frameId)) {
+                    return ReassemblyResult.Incomplete
+                }
+                if (oldest.receivedCount in 1 until oldest.fragCount) {
+                    droppedOlder = true
+                }
+                slot = oldest
+                slot.start(frameId, fragCount, groupCount, frameSize, flags and FLAG_KEYFRAME)
+            }
+        } else if (fragCount != slot.fragCount || frameSize != slot.frameSize) {
+            return ReassemblyResult.Incomplete
+        }
+
+        lastSendTsUs = readBe32Unsigned(packet, 16).toInt()
+        lastPacketAccepted = true
+
+        if (isFecParity) {
+            if (!slot.receivedParity[indexField]) {
+                System.arraycopy(
+                    packet,
+                    UDP_HEADER_SIZE,
+                    slot.parityBuf,
+                    indexField * UDP_MAX_PAYLOAD,
+                    UDP_MAX_PAYLOAD,
+                )
+                slot.receivedParity[indexField] = true
+                tryRecoverGroup(slot, indexField)
+            }
+        } else {
+            val offset = indexField * UDP_MAX_PAYLOAD
+            if (!slot.receivedFrags[indexField]) {
+                System.arraycopy(packet, UDP_HEADER_SIZE, slot.buffer, offset, payloadLen)
+                slot.receivedFrags[indexField] = true
+                slot.receivedCount++
+                tryRecoverGroup(slot, indexField / FEC_GROUP_SIZE)
+            }
+        }
+
+        if (slot.receivedCount == slot.fragCount) {
+            val gap = if (lastCompletedFrameId >= 0L) {
+                ((slot.frameId.toInt() - lastCompletedFrameId.toInt()) - 1).coerceIn(0, 1000)
+            } else {
+                0
+            }
+            if (gap > 0) {
+                lostFrames += gap
+            }
+            val completedId = slot.frameId
+            val completedSize = slot.frameSize
+            val isKey = (slot.flags and FLAG_KEYFRAME) != 0
+            val outData = slot.buffer
+            lastCompletedFrameId = completedId
+            slot.reset()
+
+            // Drop any older incomplete slot behind the completed frame
+            for (other in slots) {
+                if (other.isActive() && isStrictlyOlder(other.frameId, completedId)) {
+                    other.reset()
+                }
+            }
+            return ReassemblyResult.Complete(outData, completedSize, isKey, hadGap = gap > 0)
+        }
+
+        return if (droppedOlder) ReassemblyResult.FrameDropped else ReassemblyResult.Incomplete
+    }
+
+    fun hasIncompleteFrame(): Boolean = slots.any { it.isActive() && it.receivedCount > 0 }
+
+    fun resetIncomplete() {
+        for (s in slots) {
+            s.reset()
+        }
+    }
+
+    fun resetAll() {
+        lastCompletedFrameId = -1L
+        lastPacketAccepted = false
+        for (s in slots) {
+            s.reset()
+        }
+    }
+
+    /** Frames lost since the previous call. */
+    fun takeLostFrames(): Int {
+        val v = lostFrames
+        lostFrames = 0
+        return v
+    }
+
+    fun takeFecRecoveredCount(): Int {
+        val v = fecRecoveredCount
+        fecRecoveredCount = 0
+        return v
+    }
+
+    private fun tryRecoverGroup(slot: FrameSlot, groupIdx: Int) {
+        if (groupIdx !in 0 until slot.groupCount || !slot.receivedParity[groupIdx]) return
+        val start = groupIdx * FEC_GROUP_SIZE
+        val end = minOf(start + FEC_GROUP_SIZE, slot.fragCount)
+        var missingIdx = -1
+        var missingCount = 0
+        for (i in start until end) {
+            if (!slot.receivedFrags[i]) {
+                missingIdx = i
+                missingCount++
+                if (missingCount > 1) return
+            }
+        }
+        if (missingCount != 1 || missingIdx < 0) return
+
+        val dstOffset = missingIdx * UDP_MAX_PAYLOAD
+        val copyLen = minOf(UDP_MAX_PAYLOAD, slot.frameSize - dstOffset)
+        if (copyLen <= 0) return
+
+        val parityOffset = groupIdx * UDP_MAX_PAYLOAD
+        System.arraycopy(slot.parityBuf, parityOffset, slot.buffer, dstOffset, copyLen)
+
+        for (i in start until end) {
+            if (i == missingIdx) continue
+            val srcOffset = i * UDP_MAX_PAYLOAD
+            val srcLen = minOf(UDP_MAX_PAYLOAD, slot.frameSize - srcOffset)
+            val xorLen = minOf(copyLen, srcLen)
+            for (b in 0 until xorLen) {
+                slot.buffer[dstOffset + b] =
+                    (slot.buffer[dstOffset + b].toInt() xor slot.buffer[srcOffset + b].toInt()).toByte()
+            }
+        }
+
+        slot.receivedFrags[missingIdx] = true
+        slot.receivedCount++
+        fecRecoveredCount++
+    }
+
+    private fun readBe16Unsigned(buf: ByteArray, offset: Int): Int {
+        return ((buf[offset].toInt() and 0xFF) shl 8) or
+            (buf[offset + 1].toInt() and 0xFF)
+    }
+
+    private fun readBe32Unsigned(buf: ByteArray, offset: Int): Long {
+        return ((buf[offset].toLong() and 0xFFL) shl 24) or
+            ((buf[offset + 1].toLong() and 0xFFL) shl 16) or
+            ((buf[offset + 2].toLong() and 0xFFL) shl 8) or
+            (buf[offset + 3].toLong() and 0xFFL)
+    }
+}

@@ -1,0 +1,84 @@
+#pragma once
+
+#include "display_manager.hpp"
+#include "protocol.hpp"
+#include "video_encoder.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace twinscreen {
+
+struct HostConfig {
+    uint16_t port = kDefaultStreamPort;
+    uint16_t discovery_port = kDefaultDiscoveryPort;
+    std::optional<int> requested_display; // nullopt = auto (prefers the virtual display)
+    int selected_display_index = 0;
+    uint16_t width = 0;  // 0 = native resolution of the captured display (fitted to the decoder)
+    uint16_t height = 0;
+    uint16_t fps = 60;
+    uint32_t bitrate_bps = 20'000'000;
+    EncoderBackend encoder = EncoderBackend::Auto;
+    bool keep_hdr = false; // do not switch the virtual display to SDR
+};
+
+// Live state of the server, refreshed once per second while streaming. Read by the GUI.
+struct LiveStats {
+    enum class State { Stopped, Waiting, Streaming };
+    State state = State::Stopped;
+    std::string client_ip;
+    bool udp = false;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    std::string encoder;
+    std::string display;
+    double fps = 0;
+    double mbps = 0;
+    double enc_ms = 0;
+    double latency_ms = 0; // capture -> handed to the socket
+    uint32_t target_bps = 0;
+    uint16_t net_queue_ms = 0;
+    uint64_t skipped = 0;
+    uint64_t sessions = 0;     // completed + current client sessions since start()
+    uint64_t sample_id = 0;    // increments every time the per-second numbers are refreshed
+};
+
+// Process-wide tuning (no power throttling, 1 ms timer, high priority class). Call once at start.
+void apply_process_tuning();
+
+uint32_t parse_bitrate(std::string_view text);
+
+// Capture+encode without a client, printing timings (diagnostics).
+int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const std::string& dump_path);
+
+// Streaming server: listens on TCP, advertises itself for Wi-Fi discovery and serves one tablet at
+// a time on a background thread. The configuration can be changed while running; it is picked up
+// by the next client session.
+class HostServer {
+public:
+    HostServer();
+    ~HostServer();
+    HostServer(const HostServer&) = delete;
+    HostServer& operator=(const HostServer&) = delete;
+
+    bool start(const HostConfig& cfg, std::string& err);
+    void stop();
+    [[nodiscard]] bool running() const;
+
+    void update_config(const HostConfig& cfg);
+    [[nodiscard]] LiveStats stats() const;
+
+    // Blocks until the server thread ends (stop() from another thread or a fatal error).
+    void wait();
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace twinscreen

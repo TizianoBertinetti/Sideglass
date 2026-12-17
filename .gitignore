@@ -1,0 +1,20 @@
+# C++ Host build
+host/build/
+host/out/
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/.idea/
+*.iml
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Kotlin / logs
+android/.kotlin/
+*.log

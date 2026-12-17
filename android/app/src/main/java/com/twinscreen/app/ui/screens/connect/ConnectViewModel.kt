@@ -1,0 +1,118 @@
+package com.twinscreen.app.ui.screens.connect
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.twinscreen.app.data.discovery.UdpDiscoveryClient
+import com.twinscreen.app.domain.model.HostEndpoint
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class ConnectUiState(
+    val discoveredHosts: List<HostEndpoint> = emptyList(),
+    val manualIp: String = "",
+    val manualPort: String = "55101",
+    val activeConnection: HostEndpoint? = null,
+    val errorMessage: String? = null,
+)
+
+class ConnectViewModel(
+    application: Application,
+) : AndroidViewModel(application) {
+
+    private val discoveryClient = UdpDiscoveryClient()
+    private val prefs = application.getSharedPreferences("twinscreen_prefs", Context.MODE_PRIVATE)
+    private var discoveryJob: Job? = null
+    private var inForeground = true
+
+    private val _state = MutableStateFlow(
+        ConnectUiState(
+            manualIp = prefs.getString("last_manual_ip", "") ?: "",
+            manualPort = prefs.getString("last_manual_port", "55101") ?: "55101",
+        )
+    )
+    val state: StateFlow<ConnectUiState> = _state.asStateFlow()
+
+    init {
+        updateDiscovery()
+    }
+
+    fun setForeground(foreground: Boolean) {
+        if (inForeground == foreground) return
+        inForeground = foreground
+        updateDiscovery()
+    }
+
+    private fun updateDiscovery() {
+        val shouldScan = inForeground && _state.value.activeConnection == null
+        if (shouldScan) {
+            if (discoveryJob?.isActive == true) return
+            discoveryJob = viewModelScope.launch {
+                discoveryClient.discoverHosts()
+                    .catch { ex ->
+                        _state.update { it.copy(errorMessage = "UDP discovery error: ${ex.message}") }
+                    }
+                    .collect { hosts ->
+                        _state.update { it.copy(discoveredHosts = hosts) }
+                    }
+            }
+        } else {
+            discoveryJob?.cancel()
+            discoveryJob = null
+        }
+    }
+
+    fun onManualIpChanged(ip: String) {
+        _state.update { it.copy(manualIp = ip, errorMessage = null) }
+    }
+
+    fun onManualPortChanged(port: String) {
+        val clean = port.filter { ch -> ch.isDigit() }.take(5)
+        _state.update { it.copy(manualPort = clean, errorMessage = null) }
+    }
+
+    fun connectToHost(host: HostEndpoint) {
+        val current = _state.value.activeConnection
+        // Already streaming from this host (e.g. a repeated launch intent): keep the session.
+        if (current != null && current.ip == host.ip && current.port == host.port) return
+        _state.update { it.copy(activeConnection = host, errorMessage = null) }
+        updateDiscovery()
+    }
+
+    fun connectManual() {
+        val current = _state.value
+        val ip = current.manualIp.trim()
+        val port = current.manualPort.toIntOrNull()
+        if (ip.isEmpty()) {
+            _state.update { it.copy(errorMessage = "Ingresá la IP local del PC") }
+            return
+        }
+        if (port == null || port !in 1..65535) {
+            _state.update { it.copy(errorMessage = "Puerto inválido (usá 55101)") }
+            return
+        }
+        prefs.edit()
+            .putString("last_manual_ip", ip)
+            .putString("last_manual_port", port.toString())
+            .apply()
+
+        connectToHost(
+            HostEndpoint(
+                hostname = ip,
+                ip = ip,
+                port = port,
+            )
+        )
+    }
+
+    fun disconnect(error: String? = null) {
+        _state.update { it.copy(activeConnection = null, errorMessage = error) }
+        updateDiscovery()
+    }
+}

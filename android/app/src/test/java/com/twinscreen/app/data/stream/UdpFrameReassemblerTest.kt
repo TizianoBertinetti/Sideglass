@@ -1,0 +1,260 @@
+package com.twinscreen.app.data.stream
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class UdpFrameReassemblerTest {
+
+    private fun makeDatagram(
+        frameId: Int,
+        fragIdx: Int,
+        fragCount: Int,
+        frameSize: Int,
+        payload: ByteArray,
+        flags: Int = 0,
+    ): ByteArray {
+        val out = ByteArray(UdpFrameReassembler.UDP_HEADER_SIZE + payload.size)
+        out[0] = UdpFrameReassembler.UDP_MAGIC_0
+        out[1] = UdpFrameReassembler.UDP_MAGIC_1
+        out[2] = flags.toByte()
+        out[3] = 0
+        out[4] = ((frameId ushr 24) and 0xFF).toByte()
+        out[5] = ((frameId ushr 16) and 0xFF).toByte()
+        out[6] = ((frameId ushr 8) and 0xFF).toByte()
+        out[7] = (frameId and 0xFF).toByte()
+        out[8] = ((fragIdx ushr 8) and 0xFF).toByte()
+        out[9] = (fragIdx and 0xFF).toByte()
+        out[10] = ((fragCount ushr 8) and 0xFF).toByte()
+        out[11] = (fragCount and 0xFF).toByte()
+        out[12] = ((frameSize ushr 24) and 0xFF).toByte()
+        out[13] = ((frameSize ushr 16) and 0xFF).toByte()
+        out[14] = ((frameSize ushr 8) and 0xFF).toByte()
+        out[15] = (frameSize and 0xFF).toByte()
+        System.arraycopy(payload, 0, out, UdpFrameReassembler.UDP_HEADER_SIZE, payload.size)
+        return out
+    }
+
+    @Test
+    fun `single fragment frame completes immediately`() {
+        val reassembler = UdpFrameReassembler()
+        val payload = byteArrayOf(0, 0, 0, 1, 0x65, 0x11, 0x22)
+        val dgram = makeDatagram(
+            frameId = 1,
+            fragIdx = 0,
+            fragCount = 1,
+            frameSize = payload.size,
+            payload = payload,
+            flags = UdpFrameReassembler.FLAG_KEYFRAME,
+        )
+
+        val res = reassembler.onDatagram(dgram, dgram.size)
+        assertTrue(res is UdpFrameReassembler.ReassemblyResult.Complete)
+        val complete = res as UdpFrameReassembler.ReassemblyResult.Complete
+        assertTrue(complete.isKeyFrame)
+        assertEquals(payload.size, complete.size)
+        assertArrayEquals(payload, complete.data.copyOf(complete.size))
+    }
+
+    @Test
+    fun `multi fragment frame reassembles out of order`() {
+        val reassembler = UdpFrameReassembler()
+        val totalSize = UdpFrameReassembler.UDP_MAX_PAYLOAD * 2 + 120
+        val expected = ByteArray(totalSize) { (it % 251).toByte() }
+
+        val p0 = expected.copyOfRange(0, UdpFrameReassembler.UDP_MAX_PAYLOAD)
+        val p1 = expected.copyOfRange(UdpFrameReassembler.UDP_MAX_PAYLOAD, UdpFrameReassembler.UDP_MAX_PAYLOAD * 2)
+        val p2 = expected.copyOfRange(UdpFrameReassembler.UDP_MAX_PAYLOAD * 2, totalSize)
+
+        val d2 = makeDatagram(10, 2, 3, totalSize, p2)
+        val d0 = makeDatagram(10, 0, 3, totalSize, p0)
+        val d1 = makeDatagram(10, 1, 3, totalSize, p1)
+
+        assertTrue(reassembler.onDatagram(d2, d2.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        assertTrue(reassembler.onDatagram(d0, d0.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+
+        val res = reassembler.onDatagram(d1, d1.size)
+        assertTrue(res is UdpFrameReassembler.ReassemblyResult.Complete)
+        val complete = res as UdpFrameReassembler.ReassemblyResult.Complete
+        assertEquals(totalSize, complete.size)
+        assertArrayEquals(expected, complete.data.copyOf(complete.size))
+    }
+
+    @Test
+    fun `interleaved packets between consecutive frames complete without dropping`() {
+        val reassembler = UdpFrameReassembler()
+        val p0 = ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD) { 1 }
+        val p1 = ByteArray(10) { 2 }
+        val d5a = makeDatagram(5, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 10, p0)
+        val d6a = makeDatagram(6, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 20, p0)
+        val d5b = makeDatagram(5, 1, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 10, p1)
+
+        assertTrue(reassembler.onDatagram(d5a, d5a.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        assertTrue(reassembler.onDatagram(d6a, d6a.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+
+        val res = reassembler.onDatagram(d5b, d5b.size)
+        assertTrue(res is UdpFrameReassembler.ReassemblyResult.Complete)
+    }
+
+    @Test
+    fun `third frame evicts oldest incomplete frame and emits FrameDropped`() {
+        val reassembler = UdpFrameReassembler()
+        val p0 = ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD) { 1 }
+        val d5 = makeDatagram(5, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 10, p0)
+        val d6 = makeDatagram(6, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 20, p0)
+        val d7 = makeDatagram(7, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 30, p0)
+
+        assertTrue(reassembler.onDatagram(d5, d5.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        assertTrue(reassembler.onDatagram(d6, d6.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+
+        val res = reassembler.onDatagram(d7, d7.size)
+        assertTrue(res is UdpFrameReassembler.ReassemblyResult.FrameDropped)
+    }
+
+    @Test
+    fun `corrupt or truncated datagrams are safely ignored`() {
+        val reassembler = UdpFrameReassembler()
+        assertTrue(reassembler.onDatagram(ByteArray(4), 4) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+
+        val badMagic = ByteArray(32)
+        badMagic[0] = 0x00
+        assertTrue(reassembler.onDatagram(badMagic, badMagic.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+
+        val badFrag = makeDatagram(1, 5, 2, 100, byteArrayOf(1, 2, 3))
+        assertTrue(reassembler.onDatagram(badFrag, badFrag.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+    }
+
+    @Test
+    fun `incomplete frame state can be detected and reset on timeout`() {
+        val reassembler = UdpFrameReassembler()
+        val p0 = ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD) { 7 }
+        val d0 = makeDatagram(42, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 16, p0)
+
+        assertTrue(reassembler.onDatagram(d0, d0.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        assertTrue(reassembler.hasIncompleteFrame())
+
+        reassembler.resetIncomplete()
+        assertTrue(!reassembler.hasIncompleteFrame())
+    }
+
+    @Test
+    fun `xor fec recovers one lost packet per group across multi-group frame`() {
+        val reassembler = UdpFrameReassembler()
+        val maxP = UdpFrameReassembler.UDP_MAX_PAYLOAD
+        val fragCount = 14 // 3 groups: [0..5], [6..11], [12..13]
+        val totalSize = (fragCount - 1) * maxP + 321
+        val expected = ByteArray(totalSize) { ((it * 7 + 13) % 251).toByte() }
+
+        // Drop 1 fragment in each group: 2, 9, 13
+        val dropped = setOf(2, 9, 13)
+
+        for (groupIdx in 0 until 3) {
+            val start = groupIdx * UdpFrameReassembler.FEC_GROUP_SIZE
+            val end = minOf(start + UdpFrameReassembler.FEC_GROUP_SIZE, fragCount)
+            val parity = ByteArray(maxP)
+
+            for (i in start until end) {
+                val offset = i * maxP
+                val len = minOf(maxP, totalSize - offset)
+                val chunk = expected.copyOfRange(offset, offset + len)
+                for (b in 0 until len) {
+                    parity[b] = (parity[b].toInt() xor chunk[b].toInt()).toByte()
+                }
+                if (i !in dropped) {
+                    val dgram = makeDatagram(77, i, fragCount, totalSize, chunk, UdpFrameReassembler.FLAG_KEYFRAME)
+                    val res = reassembler.onDatagram(dgram, dgram.size)
+                    assertTrue(res is UdpFrameReassembler.ReassemblyResult.Incomplete)
+                }
+            }
+
+            val pgram = makeDatagram(
+                frameId = 77,
+                fragIdx = groupIdx,
+                fragCount = fragCount,
+                frameSize = totalSize,
+                payload = parity,
+                flags = UdpFrameReassembler.FLAG_KEYFRAME or UdpFrameReassembler.FLAG_FEC_PARITY,
+            )
+            val res = reassembler.onDatagram(pgram, pgram.size)
+            if (groupIdx < 2) {
+                assertTrue(res is UdpFrameReassembler.ReassemblyResult.Incomplete)
+            } else {
+                assertTrue(res is UdpFrameReassembler.ReassemblyResult.Complete)
+                val complete = res as UdpFrameReassembler.ReassemblyResult.Complete
+                assertTrue(complete.isKeyFrame)
+                assertEquals(totalSize, complete.size)
+                assertArrayEquals(expected, complete.data.copyOf(complete.size))
+                assertEquals(3, reassembler.takeFecRecoveredCount())
+            }
+        }
+    }
+
+    @Test
+    fun `gaps in completed frame ids are counted as lost frames and flagged`() {
+        val reassembler = UdpFrameReassembler()
+        val payload = byteArrayOf(0, 0, 0, 1, 0x65)
+        for (id in listOf(1, 2)) {
+            val d = makeDatagram(frameId = id, fragIdx = 0, fragCount = 1, frameSize = payload.size, payload = payload)
+            val res = reassembler.onDatagram(d, d.size) as UdpFrameReassembler.ReassemblyResult.Complete
+            assertTrue(!res.hadGap)
+        }
+        val d5 = makeDatagram(frameId = 5, fragIdx = 0, fragCount = 1, frameSize = payload.size, payload = payload)
+        val res5 = reassembler.onDatagram(d5, d5.size) as UdpFrameReassembler.ReassemblyResult.Complete
+        assertTrue(res5.hadGap)
+        assertEquals(2, reassembler.takeLostFrames())
+        assertEquals(0, reassembler.takeLostFrames())
+
+        reassembler.resetAll()
+        val d1 = makeDatagram(frameId = 1, fragIdx = 0, fragCount = 1, frameSize = payload.size, payload = payload)
+        assertTrue(reassembler.onDatagram(d1, d1.size) is UdpFrameReassembler.ReassemblyResult.Complete)
+    }
+
+    @Test
+    fun `timeout reset followed by next frame does not double count loss`() {
+        val reassembler = UdpFrameReassembler()
+        val p = byteArrayOf(0, 0, 0, 1, 0x65)
+        val f1 = makeDatagram(1, 0, 1, p.size, p)
+        assertTrue(reassembler.onDatagram(f1, f1.size) is UdpFrameReassembler.ReassemblyResult.Complete)
+
+        val f2Part = makeDatagram(2, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 4, ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD))
+        assertTrue(reassembler.onDatagram(f2Part, f2Part.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        reassembler.resetIncomplete()
+
+        val f3 = makeDatagram(3, 0, 1, p.size, p)
+        assertTrue(reassembler.onDatagram(f3, f3.size) is UdpFrameReassembler.ReassemblyResult.Complete)
+        assertEquals(1, reassembler.takeLostFrames())
+    }
+
+    @Test
+    fun `invalid payload length does not evict active slot or mark packet accepted`() {
+        val reassembler = UdpFrameReassembler()
+        val p0 = ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD) { 1 }
+        val p1 = ByteArray(10) { 2 }
+        val d5a = makeDatagram(5, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 10, p0)
+        val d6a = makeDatagram(6, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 20, p0)
+        assertTrue(reassembler.onDatagram(d5a, d5a.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        assertTrue(reassembler.onDatagram(d6a, d6a.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+
+        // Corrupt FEC parity with wrong length should not evict slot 5
+        val badFec = makeDatagram(7, 0, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 10, ByteArray(12), UdpFrameReassembler.FLAG_FEC_PARITY)
+        assertTrue(reassembler.onDatagram(badFec, badFec.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        assertTrue(!reassembler.lastPacketAccepted)
+
+        val d5b = makeDatagram(5, 1, 2, UdpFrameReassembler.UDP_MAX_PAYLOAD + 10, p1)
+        assertTrue(reassembler.onDatagram(d5b, d5b.size) is UdpFrameReassembler.ReassemblyResult.Complete)
+    }
+
+    @Test
+    fun `32-bit frameId wraparound continues accepting new frames`() {
+        val reassembler = UdpFrameReassembler()
+        val p = byteArrayOf(0, 0, 0, 1, 0x65)
+        val maxId = makeDatagram(-1, 0, 1, p.size, p) // 0xFFFFFFFF
+        assertTrue(reassembler.onDatagram(maxId, maxId.size) is UdpFrameReassembler.ReassemblyResult.Complete)
+
+        val zeroId = makeDatagram(0, 0, 1, p.size, p)
+        val res0 = reassembler.onDatagram(zeroId, zeroId.size) as UdpFrameReassembler.ReassemblyResult.Complete
+        assertTrue(!res0.hadGap)
+        assertEquals(0, reassembler.takeLostFrames())
+    }
+}
