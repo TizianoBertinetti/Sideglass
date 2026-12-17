@@ -816,40 +816,29 @@ void serve_client(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - session_start).count());
     };
 
+    // Wakes the encode loop when the sender drains the queue (backpressure wait).
     std::mutex frame_mtx;
     std::condition_variable frame_cv;
-    uint64_t cap_seq = 0;
-    bool cap_has_frame = false;
-    Clock::time_point cap_ts = session_start;
-    double cap_sum_ms = 0.0;
-    uint64_t cap_count = 0;
-    std::atomic<bool> cap_stop{false};
 
     std::thread control_thread;
     std::thread sender_thread;
-    std::thread capture_thread;
 
     struct SessionThreadGuard {
-        std::atomic<bool>& cap_stop;
         std::condition_variable& frame_cv;
         SendQueue& send_queue;
         SOCKET sock;
         std::thread& control_t;
         std::thread& sender_t;
-        std::thread& capture_t;
         ~SessionThreadGuard() {
-            cap_stop.store(true, std::memory_order_release);
             frame_cv.notify_all();
             send_queue.close();
             if (sock != INVALID_SOCKET) shutdown(sock, SD_BOTH);
-            if (capture_t.joinable()) capture_t.join();
             if (sender_t.joinable()) sender_t.join();
             if (control_t.joinable()) control_t.join();
         }
-    } thread_guard{cap_stop, frame_cv, send_queue, client.get(), control_thread, sender_thread, capture_thread};
+    } thread_guard{frame_cv, send_queue, client.get(), control_thread, sender_thread};
 
     std::stop_callback stop_cb(st, [&]() {
-        cap_stop.store(true, std::memory_order_release);
         frame_cv.notify_all();
         send_queue.failed.store(true, std::memory_order_release);
         send_queue.close();
@@ -1009,7 +998,9 @@ void serve_client(
         }
     });
 
-    // 4. Decoupled Capture -> Encode pipeline (2 threads).
+    // 4. Capture -> encode on this thread, in order (like run_bench). Desktop Duplication and AMF
+    //    share the D3D11 device: a capture thread blocked in AcquireNextFrame stalls AMF
+    //    (measured: encode 4 ms in order vs ~60 ms with a separate capture thread).
     rate.arm(Clock::now() + std::chrono::seconds(2)); // grace period before the first report
     MmcssGuard mmcss(L"Capture");
     FrameScheduler sched(cfg.fps);
@@ -1027,86 +1018,27 @@ void serve_client(
     auto stat_window_start = start_time;
     constexpr int kMaxPendingVideo = 2;
 
-    capture_thread = std::thread([&]() {
-        MmcssGuard cap_mmcss(L"Capture");
-        const uint32_t acq_timeout =
-            std::clamp<uint32_t>(1000 / (std::max<uint16_t>(1, cfg.fps) * 2), 4, 8);
-        while (!cap_stop.load(std::memory_order_acquire) &&
-               !st.stop_requested() &&
-               !send_queue.failed.load(std::memory_order_acquire)) {
-            const auto t0 = Clock::now();
-            bool is_new_frame = false;
-            if (!pipeline.capture.acquire_frame(acq_timeout, is_new_frame)) {
-                if (pipeline.capture.needs_reinit()) {
-                    send_queue.failed.store(true, std::memory_order_release);
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                continue;
-            }
-            const auto t1 = Clock::now();
-            {
-                std::lock_guard lock(frame_mtx);
-                cap_sum_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                ++cap_count;
-                cap_has_frame = true;
-                if (is_new_frame) {
-                    ++cap_seq;
-                    cap_ts = t1;
-                }
-            }
-            if (is_new_frame) {
-                frame_cv.notify_one();
-            }
-        }
-        frame_cv.notify_all();
-    });
-
-    uint64_t last_seen_seq = 0;
-
     while (!st.stop_requested() && !send_queue.failed.load(std::memory_order_acquire)) {
-        Clock::time_point t1 = Clock::now();
-        {
-            std::unique_lock lock(frame_mtx);
-            if (!cap_has_frame) {
-                frame_cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
-                    return st.stop_requested() ||
-                           send_queue.failed.load(std::memory_order_acquire) ||
-                           cap_has_frame;
-                });
-            } else {
-                const auto wait_dur = sched.next_wait(Clock::now());
-                if (wait_dur > Clock::duration::zero()) {
-                    frame_cv.wait_for(lock, wait_dur, [&] {
-                        return st.stop_requested() ||
-                               send_queue.failed.load(std::memory_order_acquire) ||
-                               (cap_has_frame && cap_seq != last_seen_seq);
-                    });
-                }
-            }
-            if (st.stop_requested() || send_queue.failed.load(std::memory_order_acquire)) {
+        const auto t0 = Clock::now();
+        bool is_new_frame = false;
+        if (!pipeline.capture.acquire_frame(sched.acquire_timeout_ms(t0), is_new_frame)) {
+            if (pipeline.capture.needs_reinit()) {
+                send_queue.failed.store(true, std::memory_order_release);
                 break;
             }
-            if (!cap_has_frame) {
-                // No frame captured yet: still keep the TCP link alive (the app times out reads).
-                lock.unlock();
-                const auto now = Clock::now();
-                if (now - last_tcp_send >= std::chrono::seconds(2)) {
-                    send_queue.push(OutgoingPacket{
-                        .header = twinscreen::encode_header(twinscreen::PacketType::Ping, 0, 0),
-                    });
-                    last_tcp_send = now;
-                }
-                continue;
+            // No frame captured yet: still keep the TCP link alive (the app times out reads).
+            const auto now = Clock::now();
+            if (now - last_tcp_send >= std::chrono::seconds(2)) {
+                send_queue.push(OutgoingPacket{
+                    .header = twinscreen::encode_header(twinscreen::PacketType::Ping, 0, 0),
+                });
+                last_tcp_send = now;
             }
-            if (cap_seq != last_seen_seq) {
-                last_seen_seq = cap_seq;
-                t1 = cap_ts;
-                sched.mark_dirty();
-            } else {
-                t1 = Clock::now();
-            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
         }
+        const Clock::time_point t1 = Clock::now();
+        if (is_new_frame) sched.mark_dirty();
 
         // Adaptive bitrate (Wi-Fi): apply what RateController decided, and close silent dead UDP peers.
         if (use_udp) {
@@ -1249,17 +1181,8 @@ void serve_client(
             stats_log.flush();
             stat_window_start = t_now;
             s.reset();
-            {
-                std::lock_guard lock(frame_mtx);
-                cap_sum_ms = 0.0;
-                cap_count = 0;
-            }
         }
     }
-
-    cap_stop.store(true, std::memory_order_release);
-    frame_cv.notify_all();
-    if (capture_thread.joinable()) capture_thread.join();
 
     send_queue.close();
     shutdown(client.get(), SD_BOTH);
