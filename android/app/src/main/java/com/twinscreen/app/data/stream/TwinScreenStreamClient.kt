@@ -41,6 +41,7 @@ class TwinScreenStreamClient {
         private const val TYPE_CLIENT_HELLO = 0x06
         private const val FLAG_KEYFRAME = 0x01
         private const val KEYFRAME_THROTTLE_MS = 250L
+        private const val READ_TIMEOUT_MS = 10_000
         private const val TYPE_FEEDBACK = 0x07
         private const val CONFIG_FLAG_INTRA_REFRESH = 0x0001
         private const val CONFIG_FLAG_HEVC = 0x0002
@@ -232,11 +233,13 @@ class TwinScreenStreamClient {
             socket = Socket().apply {
                 tcpNoDelay = true
                 receiveBufferSize = 1024 * 1024
-                connect(InetSocketAddress(hostIp, port), 5000)
+                // The host sends at least a Ping every 2 s: a silent link for this long is dead
+                // (e.g. Wi-Fi dropped without a FIN) and must end the session so it reconnects.
+                soTimeout = READ_TIMEOUT_MS
             }
-            // Blocking socket reads ignore coroutine cancellation. Close the socket as soon as this
-            // session is cancelled so its loop ends and the decoder (only one 1080p60 session fits
-            // in the Snapdragon 680 VPU) is released before the next session needs it.
+            // Blocking socket calls ignore coroutine cancellation. Close the socket as soon as this
+            // session is cancelled so connect()/reads end and the decoder (only one 1080p60 session
+            // fits in the Snapdragon 680 VPU) is released before the next session needs it.
             val sessionSocket = socket
             closer = launch {
                 try {
@@ -246,6 +249,7 @@ class TwinScreenStreamClient {
                     runCatching { udpSocket?.close() }
                 }
             }
+            sessionSocket.connect(InetSocketAddress(hostIp, port), 5000)
 
             val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
             // connect() blocks and ignores coroutine cancellation: if this session was superseded

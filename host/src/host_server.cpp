@@ -1088,6 +1088,15 @@ void serve_client(
                 break;
             }
             if (!cap_has_frame) {
+                // No frame captured yet: still keep the TCP link alive (the app times out reads).
+                lock.unlock();
+                const auto now = Clock::now();
+                if (now - last_tcp_send >= std::chrono::seconds(2)) {
+                    send_queue.push(OutgoingPacket{
+                        .header = twinscreen::encode_header(twinscreen::PacketType::Ping, 0, 0),
+                    });
+                    last_tcp_send = now;
+                }
                 continue;
             }
             if (cap_seq != last_seen_seq) {
