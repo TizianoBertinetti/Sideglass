@@ -257,4 +257,23 @@ class UdpFrameReassemblerTest {
         assertTrue(!res0.hadGap)
         assertEquals(0, reassembler.takeLostFrames())
     }
+    @Test
+    fun `frames that never complete are still reported as lost`() {
+        // Lossy Wi-Fi: every frame misses its 2nd fragment and none completes. The host's rate
+        // controller only learns about losses through takeLostFrames(), so this must not stay 0.
+        val reassembler = UdpFrameReassembler()
+        val size = UdpFrameReassembler.UDP_MAX_PAYLOAD + 4
+        for (id in 1..10) {
+            val part = makeDatagram(id, 0, 2, size, ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD))
+            reassembler.onDatagram(part, part.size)
+        }
+        reassembler.resetIncomplete() // receive timeout
+        assertEquals(10, reassembler.takeLostFrames())
+
+        // A later complete frame must not count the same frames again.
+        val p = byteArrayOf(0, 0, 0, 1, 0x65)
+        val f11 = makeDatagram(11, 0, 1, p.size, p)
+        assertTrue(reassembler.onDatagram(f11, f11.size) is UdpFrameReassembler.ReassemblyResult.Complete)
+        assertEquals(0, reassembler.takeLostFrames())
+    }
 }

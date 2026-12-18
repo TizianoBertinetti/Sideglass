@@ -80,6 +80,8 @@ class UdpFrameReassembler(
 
     private val slots = Array(2) { FrameSlot(initialCapacity) }
     private var lastCompletedFrameId: Long = -1L
+    /** Newest frame already counted, as completed or as lost (so no frame is counted twice). */
+    private var lastAccountedFrameId: Long = -1L
     private var fecRecoveredCount: Int = 0
     private var lostFrames: Int = 0
 
@@ -154,6 +156,7 @@ class UdpFrameReassembler(
                 if (oldest.receivedCount in 1 until oldest.fragCount) {
                     droppedOlder = true
                 }
+                accountAbandoned(oldest.frameId)
                 slot = oldest
                 slot.start(frameId, fragCount, groupCount, frameSize, flags and FLAG_KEYFRAME)
             }
@@ -192,10 +195,14 @@ class UdpFrameReassembler(
             } else {
                 0
             }
-            if (gap > 0) {
-                lostFrames += gap
-            }
             val completedId = slot.frameId
+            if (lastAccountedFrameId >= 0L) {
+                val missed = (completedId.toInt() - lastAccountedFrameId.toInt()) - 1
+                if (missed > 0) lostFrames += missed.coerceAtMost(1000)
+            }
+            if (lastAccountedFrameId < 0L || isStrictlyOlder(lastAccountedFrameId, completedId)) {
+                lastAccountedFrameId = completedId
+            }
             val completedSize = slot.frameSize
             val isKey = (slot.flags and FLAG_KEYFRAME) != 0
             val outData = slot.buffer
@@ -217,6 +224,9 @@ class UdpFrameReassembler(
     fun hasIncompleteFrame(): Boolean = slots.any { it.isActive() && it.receivedCount > 0 }
 
     fun resetIncomplete() {
+        slots.filter { it.isActive() }
+            .sortedWith { a, b -> a.frameId.toInt() - b.frameId.toInt() }
+            .forEach { accountAbandoned(it.frameId) }
         for (s in slots) {
             s.reset()
         }
@@ -224,6 +234,7 @@ class UdpFrameReassembler(
 
     fun resetAll() {
         lastCompletedFrameId = -1L
+        lastAccountedFrameId = -1L
         lastPacketAccepted = false
         for (s in slots) {
             s.reset()
@@ -235,6 +246,24 @@ class UdpFrameReassembler(
         val v = lostFrames
         lostFrames = 0
         return v
+    }
+
+    /**
+     * Counts a frame given up on (evicted or timed out) as lost, together with any frames between
+     * it and the last counted one that never showed up. Without this, a link where no frame ever
+     * completes reports zero losses and the host never lowers the bitrate.
+     */
+    private fun accountAbandoned(frameId: Long) {
+        if (lastAccountedFrameId < 0L) {
+            lostFrames++
+            lastAccountedFrameId = frameId
+            return
+        }
+        val delta = frameId.toInt() - lastAccountedFrameId.toInt()
+        if (delta > 0) {
+            lostFrames += delta.coerceAtMost(1000)
+            lastAccountedFrameId = frameId
+        }
     }
 
     fun takeFecRecoveredCount(): Int {
