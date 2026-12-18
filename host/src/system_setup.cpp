@@ -189,7 +189,9 @@ int run_elevated_setup() {
     if (!sei.hProcess) {
         return -2;
     }
-    const DWORD wait_rc = WaitForSingleObject(sei.hProcess, 10 * 60 * 1000);
+    // Longer than winget's own 15 min limit inside perform_setup(), so we never report a failure
+    // while the elevated setup is still running.
+    const DWORD wait_rc = WaitForSingleObject(sei.hProcess, 20 * 60 * 1000);
     DWORD code = static_cast<DWORD>(-2);
     if (wait_rc == WAIT_OBJECT_0) {
         GetExitCodeProcess(sei.hProcess, &code);
