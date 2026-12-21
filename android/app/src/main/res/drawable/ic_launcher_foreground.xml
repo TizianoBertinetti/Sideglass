@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left desktop display -->
+    <path
+        android:pathData="M24,38h28a4,4 0 0 1 4,4v22a4,4 0 0 1 -4,4H24a4,4 0 0 1 -4,-4V42a4,4 0 0 1 4,-4z"
+        android:strokeColor="#64748B"
+        android:strokeWidth="4.2"
+        android:strokeLineJoin="round" />
+    <!-- Right tablet display -->
+    <path
+        android:pathData="M68,30h16a4,4 0 0 1 4,4v40a4,4 0 0 1 -4,4H68a4,4 0 0 1 -4,-4V34a4,4 0 0 1 4,-4z"
+        android:strokeColor="#F7F8F8"
+        android:strokeWidth="4.2"
+        android:strokeLineJoin="round" />
+    <!-- Cobalt cursor/arrow crossing the edge -->
+    <path
+        android:pathData="M43,54H71M71,54L62,45M71,54L62,63"
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="4.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

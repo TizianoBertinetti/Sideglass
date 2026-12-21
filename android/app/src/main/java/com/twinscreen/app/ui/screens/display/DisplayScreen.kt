@@ -4,15 +4,21 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -316,18 +322,30 @@ fun DisplayScreen(
             )
         }
 
-        // Discreet corner button to toggle HUD
-        OutlinedButton(
-            onClick = { showOverlay = !showOverlay },
+        // Discreet translucent edge handle on the left border (does not cover desktop corners)
+        Box(
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(12.dp),
-            colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = Color(0x66161B22),
-                contentColor = Color.White,
-            ),
+                .align(Alignment.CenterStart)
+                .width(14.dp)
+                .height(64.dp)
+                .background(
+                    color = Color(0x55141518),
+                    shape = RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp),
+                )
+                .border(
+                    width = 1.dp,
+                    color = Color(0x55FFFFFF),
+                    shape = RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp),
+                )
+                .clickable { showOverlay = !showOverlay },
+            contentAlignment = Alignment.Center,
         ) {
-            Text(if (showOverlay) "Ocultar" else "HUD")
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(22.dp)
+                    .background(Color(0xCCFFFFFF), RoundedCornerShape(2.dp)),
+            )
         }
 
         AnimatedVisibility(
@@ -337,11 +355,12 @@ fun DisplayScreen(
                 .padding(bottom = 24.dp),
         ) {
             Text(
-                text = "Tocá con 2 dedos (o HUD) para ver estadísticas y opciones",
-                color = Color.White,
+                text = "Tocá la pestaña del borde o usá 2 dedos para abrir opciones",
+                color = Color(0xFFF7F8F8),
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier
-                    .background(Color(0xAA161B22), RoundedCornerShape(10.dp))
+                    .background(Color(0xCC141518), RoundedCornerShape(10.dp))
+                    .border(1.dp, Color(0xFF23262D), RoundedCornerShape(10.dp))
                     .padding(horizontal = 14.dp, vertical = 8.dp),
             )
         }
@@ -349,11 +368,12 @@ fun DisplayScreen(
         if (reconnectingAttempt != null) {
             Text(
                 text = "Reconectando (${reconnectingAttempt}/3)...",
-                color = Color.White,
+                color = Color(0xFFF7F8F8),
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .background(Color(0xCC161B22), RoundedCornerShape(12.dp))
+                    .background(Color(0xDC141518), RoundedCornerShape(12.dp))
+                    .border(1.dp, Color(0xFF23262D), RoundedCornerShape(12.dp))
                     .padding(horizontal = 20.dp, vertical = 12.dp),
             )
         }
@@ -361,38 +381,62 @@ fun DisplayScreen(
         AnimatedVisibility(
             visible = showOverlay,
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 16.dp),
+                .align(Alignment.CenterStart)
+                .padding(start = 24.dp),
         ) {
-            Row(
+            Column(
                 modifier = Modifier
-                    .background(Color(0xCC161B22), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .background(Color(0xEB141518), RoundedCornerShape(14.dp))
+                    .border(1.dp, Color(0xFF23262D), RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 val mbpsText = String.format(Locale.US, "%.1f", stats.kbps / 1000.0)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = host.hostname,
+                        color = Color(0xFFF7F8F8),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = "${stats.currentFps} fps · $mbpsText Mbps · ${String.format(Locale.US, "%.1f", stats.decodeMs)} ms",
+                        color = Color(0xFF4ADE80),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Text(
-                    text = "${host.hostname} • ${stats.transport} • ${stats.width}×${stats.height} • ${stats.currentFps} fps • $mbpsText Mbps • decode ${String.format(Locale.US, "%.1f", stats.decodeMs)} ms" +
-                        if (stats.transport == "UDP") " • red +${stats.netQueueMs} ms" else "",
-                    color = Color.White,
+                    text = "${stats.transport} · ${stats.width}×${stats.height}" +
+                        if (stats.transport == "UDP") " · red +${stats.netQueueMs} ms" else "",
+                    color = Color(0xFF8A8F98),
                     style = MaterialTheme.typography.bodySmall,
                 )
-                OutlinedButton(
-                    onClick = { touchEnabled = !touchEnabled },
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = if (touchEnabled) Color(0xFF58A6FF) else Color.LightGray,
-                    ),
-                ) {
-                    Text(if (touchEnabled) "Táctil: ON" else "Táctil: OFF")
-                }
-                Button(
-                    onClick = { onDisconnect(null) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                    ),
-                ) {
-                    Text("Desconectar")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { touchEnabled = !touchEnabled },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (touchEnabled) Color(0xFF60A5FA) else Color(0xFF23262D),
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = if (touchEnabled) Color(0xFF60A5FA) else Color(0xFF8A8F98),
+                        ),
+                    ) {
+                        Text(if (touchEnabled) "Táctil: ON" else "Táctil: OFF")
+                    }
+                    Button(
+                        onClick = { onDisconnect(null) },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFFDC2626),
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text("Desconectar")
+                    }
                 }
             }
         }

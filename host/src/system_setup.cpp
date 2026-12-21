@@ -74,6 +74,24 @@ bool restart_vdd_device() {
     return done;
 }
 
+bool query_primary_rect(LONG& x, LONG& y, LONG& w, LONG& h) {
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd)) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) == 0) continue;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
+            x = dm.dmPosition.x;
+            y = dm.dmPosition.y;
+            w = static_cast<LONG>(dm.dmPelsWidth);
+            h = static_cast<LONG>(dm.dmPelsHeight);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::filesystem::path setup_log_path() {
@@ -99,6 +117,15 @@ VirtualDisplayStatus query_virtual_display() {
         if (EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
             st.current = {static_cast<uint16_t>(dm.dmPelsWidth), static_cast<uint16_t>(dm.dmPelsHeight),
                           static_cast<uint16_t>(dm.dmDisplayFrequency)};
+            LONG px = 0, py = 0, pw = 0, ph = 0;
+            if (attached && query_primary_rect(px, py, pw, ph)) {
+                const LONG vx = dm.dmPosition.x;
+                const LONG vy = dm.dmPosition.y;
+                if (vx < px) st.position = DisplayPosition::Left;
+                else if (vy < py) st.position = DisplayPosition::Top;
+                else if (vy >= py + ph) st.position = DisplayPosition::Bottom;
+                else st.position = DisplayPosition::Right;
+            }
         }
         for (DWORD m = 0;; ++m) {
             dm = {};
@@ -137,6 +164,52 @@ bool set_display_mode(const std::wstring& device, const DisplayMode& mode, std::
     const LONG r = ChangeDisplaySettingsExW(device.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
     if (r != DISP_CHANGE_SUCCESSFUL) {
         err = std::format("Windows rechazo el cambio de resolucion (codigo {}).", r);
+        return false;
+    }
+    return true;
+}
+
+bool set_display_position(const std::wstring& device, DisplayPosition pos, std::string& err) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+        err = "No se pudo leer la posicion actual del monitor virtual.";
+        return false;
+    }
+    LONG px = 0, py = 0, pw = 0, ph = 0;
+    if (!query_primary_rect(px, py, pw, ph)) {
+        err = "No se encontro el monitor principal.";
+        return false;
+    }
+    const LONG vw = static_cast<LONG>(dm.dmPelsWidth);
+    const LONG vh = static_cast<LONG>(dm.dmPelsHeight);
+    switch (pos) {
+        case DisplayPosition::Right:
+            dm.dmPosition.x = px + pw;
+            dm.dmPosition.y = py + (ph - vh) / 2;
+            break;
+        case DisplayPosition::Left:
+            dm.dmPosition.x = px - vw;
+            dm.dmPosition.y = py + (ph - vh) / 2;
+            break;
+        case DisplayPosition::Top:
+            dm.dmPosition.x = px + (pw - vw) / 2;
+            dm.dmPosition.y = py - vh;
+            break;
+        case DisplayPosition::Bottom:
+            dm.dmPosition.x = px + (pw - vw) / 2;
+            dm.dmPosition.y = py + ph;
+            break;
+    }
+    dm.dmFields = DM_POSITION;
+    const LONG r1 = ChangeDisplaySettingsExW(device.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+    if (r1 != DISP_CHANGE_SUCCESSFUL) {
+        err = std::format("Windows rechazo la nueva posicion (codigo {}).", r1);
+        return false;
+    }
+    const LONG r2 = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+    if (r2 != DISP_CHANGE_SUCCESSFUL) {
+        err = std::format("No se pudo aplicar la distribucion (codigo {}).", r2);
         return false;
     }
     return true;

@@ -9,6 +9,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,10 +84,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val isDark = isSystemInDarkTheme()
                 val isStreaming = state.activeConnection != null
-                LaunchedEffect(isStreaming) {
+                LaunchedEffect(isStreaming, isDark) {
                     isStreamingState = isStreaming
-                    setImmersiveMode(isStreaming)
+                    setImmersiveMode(isStreaming, isDark)
                     syncLocks()
                 }
 
@@ -150,7 +152,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun setImmersiveMode(enabled: Boolean) {
+    private fun setImmersiveMode(enabled: Boolean, isDark: Boolean) {
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         if (enabled) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -160,6 +162,8 @@ class MainActivity : ComponentActivity() {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller.show(WindowInsetsCompat.Type.systemBars())
+            controller.isAppearanceLightStatusBars = !isDark
+            controller.isAppearanceLightNavigationBars = !isDark
         }
     }
 }

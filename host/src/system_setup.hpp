@@ -18,11 +18,14 @@ struct DisplayMode {
     uint16_t hz = 0;
 };
 
+enum class DisplayPosition { Right, Left, Top, Bottom };
+
 struct VirtualDisplayStatus {
     bool driver_present = false;  // Virtual Display Driver adapter exists
     bool active = false;          // attached to the desktop (extended)
     std::wstring device;          // \\.\DISPLAYn
     DisplayMode current;
+    DisplayPosition position = DisplayPosition::Right;
     std::vector<DisplayMode> modes; // unique sizes, largest first
 };
 
@@ -30,6 +33,9 @@ VirtualDisplayStatus query_virtual_display();
 
 // Changes the resolution of a display (no admin needed). Persists in the registry.
 bool set_display_mode(const std::wstring& device, const DisplayMode& mode, std::string& err);
+
+// Moves a display relative to the primary monitor (no admin needed). Persists in the registry.
+bool set_display_position(const std::wstring& device, DisplayPosition pos, std::string& err);
 
 // Windows "Extend these displays" topology (turns the virtual monitor on). No admin needed.
 bool extend_displays(std::string& err);
