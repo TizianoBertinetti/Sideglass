@@ -5,6 +5,7 @@
 #include "display_manager.hpp"
 #include "host_server.hpp"
 #include "log_sink.hpp"
+#include "preview_capture.hpp"
 #include "process_util.hpp"
 #include "system_setup.hpp"
 
@@ -24,7 +25,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <fstream>
@@ -36,6 +40,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -47,6 +52,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr wchar_t kWindowClass[] = L"TwinScreenHostWindow";
+constexpr const char* kVersionLabel = "v0.4";
 
 // ---------------------------------------------------------------------------------------------
 // Settings (%LOCALAPPDATA%\TwinScreen\settings.ini)
@@ -60,6 +66,8 @@ struct Settings {
     bool auto_usb = true;  // open the app on the tablet when it is plugged in
     bool autostart = true; // start the server when the window opens
     int theme = 0;         // 0 auto (Windows), 1 dark, 2 light
+    int tablet_w_mm = 0;   // last physical screen size the tablet reported (0 = never)
+    int tablet_h_mm = 0;
 };
 
 bool system_prefers_dark() {
@@ -99,6 +107,8 @@ Settings load_settings() {
         else if (k == "auto_usb") s.auto_usb = v != 0;
         else if (k == "autostart") s.autostart = v != 0;
         else if (k == "theme") s.theme = std::clamp(v, 0, 2);
+        else if (k == "tablet_w_mm") s.tablet_w_mm = std::clamp(v, 0, 1000);
+        else if (k == "tablet_h_mm") s.tablet_h_mm = std::clamp(v, 0, 1000);
     }
     return s;
 }
@@ -108,7 +118,7 @@ void save_settings(const Settings& s) {
     f << "fps=" << s.fps << "\nbitrate_mbps=" << s.bitrate_mbps << "\nencoder=" << s.encoder
       << "\ndisplay=" << s.display << "\nkeep_hdr=" << (s.keep_hdr ? 1 : 0)
       << "\nauto_usb=" << (s.auto_usb ? 1 : 0) << "\nautostart=" << (s.autostart ? 1 : 0)
-      << "\ntheme=" << s.theme << "\n";
+      << "\ntheme=" << s.theme << "\ntablet_w_mm=" << s.tablet_w_mm << "\ntablet_h_mm=" << s.tablet_h_mm << "\n";
 }
 
 HostConfig to_config(const Settings& s) {
@@ -151,6 +161,13 @@ std::vector<std::string> local_ipv4_addresses() {
     return out;
 }
 
+std::string upper_ascii(std::string s) {
+    for (auto& c : s) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return s;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Background state shared between the UI thread and the worker threads
 // ---------------------------------------------------------------------------------------------
@@ -168,7 +185,16 @@ struct Shared {
     bool auto_usb = true;
 
     VirtualDisplayStatus vdd;
+    std::vector<DisplayInfo> displays; // active Windows displays with desktop coordinates
     std::optional<bool> firewall_ok;
+
+    // Small picture of the virtual monitor for the window (filled by preview_loop with GDI,
+    // outside the capture/encode path). BGRA, top-down.
+    std::vector<uint8_t> preview_px;
+    int preview_w = 0;
+    int preview_h = 0;
+    uint64_t preview_seq = 0;
+    Clock::time_point preview_wanted{}; // the UI asks for pictures while it is drawing them
 
     std::string busy;          // label of the running task ("" = idle)
     std::deque<std::function<void()>> tasks;
@@ -186,7 +212,7 @@ struct Shared {
     }
 };
 
-// Polls adb and the virtual display every ~1.5 s; prepares newly plugged USB tablets.
+// Polls adb and the displays every ~1.5 s; prepares newly plugged USB tablets.
 void watcher_loop(Shared& sh) {
     std::optional<Adb> adb;
     if (auto p = Adb::find()) adb.emplace(*p);
@@ -201,6 +227,7 @@ void watcher_loop(Shared& sh) {
     }
     for (;;) {
         auto vdd = query_virtual_display();
+        auto displays = enumerate_displays();
         std::vector<AdbDevice> devs;
         if (adb) devs = adb->devices();
 
@@ -210,6 +237,7 @@ void watcher_loop(Shared& sh) {
         {
             std::lock_guard lock(sh.mtx);
             sh.vdd = std::move(vdd);
+            sh.displays = std::move(displays);
             running = sh.server_running;
             auto_usb = sh.auto_usb;
             installed = sh.app_installed;
@@ -255,6 +283,69 @@ void watcher_loop(Shared& sh) {
     }
 }
 
+// Twice a second, while the window is drawing the stage, takes a small GDI picture of the virtual
+// monitor. It never touches the Desktop Duplication + encoder device (see AGENTS.md lessons).
+void preview_loop(Shared& sh) {
+    constexpr int kThumbW = 480;
+    for (;;) {
+        RECT src{};
+        bool want = false;
+        {
+            std::unique_lock lock(sh.mtx);
+            sh.cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return sh.quit; });
+            if (sh.quit) return;
+            want = Clock::now() - sh.preview_wanted < std::chrono::seconds(1);
+            for (const auto& d : sh.displays) {
+                if (d.is_virtual) {
+                    src = RECT{d.left, d.top, d.left + d.width, d.top + d.height};
+                    break;
+                }
+            }
+        }
+        const int sw = src.right - src.left;
+        const int shh = src.bottom - src.top;
+        if (!want || sw <= 0 || shh <= 0) continue;
+        const int tw = kThumbW;
+        const int th = std::max(1, tw * shh / sw);
+
+        std::vector<uint8_t> px;
+        HDC screen = GetDC(nullptr);
+        if (!screen) continue;
+        HDC mem = CreateCompatibleDC(screen);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = tw;
+        bi.bmiHeader.biHeight = -th; // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bmp = mem ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        if (bmp && bits) {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            SetStretchBltMode(mem, HALFTONE);
+            SetBrushOrgEx(mem, 0, 0, nullptr);
+            if (StretchBlt(mem, 0, 0, tw, th, screen, src.left, src.top, sw, shh, SRCCOPY)) {
+                GdiFlush();
+                px.resize(static_cast<size_t>(tw) * th * 4);
+                std::memcpy(px.data(), bits, px.size());
+                for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+            }
+            SelectObject(mem, old);
+        }
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        if (px.empty()) continue;
+
+        std::lock_guard lock(sh.mtx);
+        sh.preview_px = std::move(px);
+        sh.preview_w = tw;
+        sh.preview_h = th;
+        ++sh.preview_seq;
+    }
+}
+
 // Runs user-triggered actions (install, UAC setup, resolution change) one at a time.
 void task_loop(Shared& sh) {
     for (;;) {
@@ -281,7 +372,7 @@ void task_loop(Shared& sh) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Look & feel — Linear Graphite + Cobalt (Dark & Light)
+// Look & feel — optical instrument: graphite + crystal cyan (see DESIGN.md)
 // ---------------------------------------------------------------------------------------------
 constexpr ImVec4 rgb(int r, int g, int b, float a = 1.0f) { return ImVec4(r / 255.f, g / 255.f, b / 255.f, a); }
 
@@ -299,59 +390,53 @@ struct Palette {
     ImVec4 accent_soft;
     ImVec4 on_accent;
     ImVec4 ok;
-    ImVec4 ok_soft;
     ImVec4 warn;
     ImVec4 danger;
     ImVec4 danger_dk;
-    ImVec4 dot;
     COLORREF caption_ref;
 };
 
 constexpr Palette dark_palette() {
     return {
         true,
-        rgb(10, 11, 13),          // #0A0B0D canvas
-        rgb(20, 21, 24),          // #141518 surface
-        rgb(7, 8, 10),            // #07080A well
-        rgb(29, 32, 38),          // #1D2026 surface_hi
-        rgb(35, 38, 45),          // #23262D border
-        rgb(247, 248, 248),       // #F7F8F8 text
-        rgb(138, 143, 152),       // #8A8F98 muted
-        rgb(96, 165, 250),        // #60A5FA accent
-        rgb(147, 197, 253),       // #93C5FD accent_hi
-        rgb(96, 165, 250, 0.16f), // accent_soft
-        rgb(8, 28, 58),           // #081C3A on_accent
-        rgb(74, 222, 128),        // #4ADE80 ok
-        rgb(74, 222, 128, 0.15f), // ok_soft
-        rgb(251, 191, 36),        // #FBBF24 warn
-        rgb(248, 113, 113),       // #F87171 danger
-        rgb(220, 38, 38),         // #DC2626 danger_dk
-        rgb(138, 143, 152, 0.22f),
-        RGB(20, 21, 24),
+        rgb(11, 13, 16),          // #0B0D10 canvas
+        rgb(18, 21, 26),          // #12151A surface
+        rgb(7, 9, 11),            // #07090B well
+        rgb(26, 30, 37),          // #1A1E25 surface_hi
+        rgb(37, 42, 51),          // #252A33 border
+        rgb(238, 241, 244),       // #EEF1F4 text
+        rgb(125, 134, 147),       // #7D8693 muted
+        rgb(111, 216, 242),       // #6FD8F2 accent (crystal cyan)
+        rgb(166, 235, 250),       // #A6EBFA accent_hi
+        rgb(111, 216, 242, 0.14f),
+        rgb(4, 33, 42),           // #04212A on_accent
+        rgb(91, 228, 155),        // #5BE49B ok
+        rgb(245, 185, 74),        // #F5B94A warn
+        rgb(255, 107, 107),       // #FF6B6B danger
+        rgb(214, 69, 69),         // #D64545 danger_dk
+        RGB(11, 13, 16),
     };
 }
 
 constexpr Palette light_palette() {
     return {
         false,
-        rgb(248, 249, 250),       // #F8F9FA canvas
+        rgb(243, 245, 247),       // #F3F5F7 canvas
         rgb(255, 255, 255),       // #FFFFFF surface
-        rgb(241, 243, 245),       // #F1F3F5 well
-        rgb(233, 236, 239),       // #E9ECEF surface_hi
-        rgb(222, 226, 230),       // #DEE2E6 border
-        rgb(17, 24, 39),          // #111827 text
-        rgb(107, 114, 128),       // #6B7280 muted
-        rgb(37, 99, 235),         // #2563EB accent
-        rgb(59, 130, 246),        // #3B82F6 accent_hi
-        rgb(37, 99, 235, 0.12f),  // accent_soft
+        rgb(233, 237, 241),       // #E9EDF1 well
+        rgb(227, 232, 237),       // #E3E8ED surface_hi
+        rgb(203, 211, 219),       // #CBD3DB border
+        rgb(14, 19, 24),          // #0E1318 text
+        rgb(91, 102, 114),        // #5B6672 muted
+        rgb(10, 126, 164),        // #0A7EA4 accent
+        rgb(11, 147, 191),        // #0B93BF accent_hi
+        rgb(10, 126, 164, 0.12f),
         rgb(255, 255, 255),       // #FFFFFF on_accent
-        rgb(22, 163, 74),         // #16A34A ok
-        rgb(22, 163, 74, 0.12f),  // ok_soft
-        rgb(217, 119, 6),         // #D97706 warn
+        rgb(21, 128, 61),         // #15803D ok
+        rgb(180, 83, 9),          // #B45309 warn
         rgb(220, 38, 38),         // #DC2626 danger
         rgb(185, 28, 28),         // #B91C1C danger_dk
-        rgb(17, 24, 39, 0.14f),
-        RGB(255, 255, 255),
+        RGB(243, 245, 247),
     };
 }
 
@@ -369,66 +454,74 @@ void apply_window_theme(HWND hwnd, const Palette& p) {
 void apply_style(float scale, const Palette& p) {
     ImGuiStyle& s = ImGui::GetStyle();
     s = ImGuiStyle();
-    s.WindowPadding = ImVec2(18, 16);
+    s.FontSizeBase = 16.0f;
+    s.WindowPadding = ImVec2(22, 18);
     s.FramePadding = ImVec2(10, 7);
     s.ItemSpacing = ImVec2(10, 9);
     s.ItemInnerSpacing = ImVec2(8, 6);
-    s.ChildRounding = 10;
-    s.FrameRounding = 7;
-    s.GrabRounding = 7;
-    s.PopupRounding = 8;
-    s.ScrollbarRounding = 8;
-    s.ScrollbarSize = 10;
+    s.ChildRounding = 8;
+    s.FrameRounding = 5;
+    s.GrabRounding = 4;
+    s.PopupRounding = 6;
+    s.ScrollbarRounding = 6;
+    s.ScrollbarSize = 8;
     s.WindowBorderSize = 0;
     s.ChildBorderSize = 1;
+    s.PopupBorderSize = 1;
     s.FrameBorderSize = 0;
-    s.GrabMinSize = 14;
+    s.GrabMinSize = 12;
     ImVec4* c = s.Colors;
     c[ImGuiCol_WindowBg] = p.canvas;
-    c[ImGuiCol_ChildBg] = p.surface;
+    c[ImGuiCol_ChildBg] = p.well;
     c[ImGuiCol_PopupBg] = p.surface;
     c[ImGuiCol_Border] = p.border;
     c[ImGuiCol_Text] = p.text;
     c[ImGuiCol_TextDisabled] = p.muted;
     c[ImGuiCol_FrameBg] = p.surface_hi;
-    c[ImGuiCol_FrameBgHovered] = p.is_dark ? rgb(38, 42, 50) : rgb(224, 228, 234);
-    c[ImGuiCol_FrameBgActive] = p.is_dark ? rgb(46, 51, 61) : rgb(212, 217, 224);
+    c[ImGuiCol_FrameBgHovered] = p.is_dark ? rgb(36, 41, 50) : rgb(216, 222, 229);
+    c[ImGuiCol_FrameBgActive] = p.is_dark ? rgb(44, 50, 61) : rgb(205, 212, 220);
     c[ImGuiCol_Button] = p.surface_hi;
-    c[ImGuiCol_ButtonHovered] = p.is_dark ? rgb(40, 45, 54) : rgb(222, 226, 232);
-    c[ImGuiCol_ButtonActive] = p.is_dark ? rgb(48, 54, 65) : rgb(208, 214, 222);
+    c[ImGuiCol_ButtonHovered] = p.is_dark ? rgb(36, 41, 50) : rgb(216, 222, 229);
+    c[ImGuiCol_ButtonActive] = p.is_dark ? rgb(44, 50, 61) : rgb(205, 212, 220);
     c[ImGuiCol_Header] = p.accent_soft;
     c[ImGuiCol_HeaderHovered] = p.surface_hi;
     c[ImGuiCol_HeaderActive] = p.accent_soft;
     c[ImGuiCol_CheckMark] = p.accent;
     c[ImGuiCol_SliderGrab] = p.accent;
     c[ImGuiCol_SliderGrabActive] = p.accent_hi;
-    c[ImGuiCol_PlotLines] = p.accent;
-    c[ImGuiCol_PlotLinesHovered] = p.accent_hi;
     c[ImGuiCol_Separator] = p.border;
     c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_ScrollbarGrab] = p.border;
+    c[ImGuiCol_ScrollbarGrabHovered] = p.muted;
     c[ImGuiCol_TextSelectedBg] = p.accent_soft;
+    c[ImGuiCol_NavCursor] = p.accent;
     s.ScaleAllSizes(scale);
     s.FontScaleDpi = scale;
 }
 
 struct Fonts {
-    ImFont* body = nullptr;
-    ImFont* bold = nullptr;
+    ImFont* body = nullptr; // Segoe UI: running text
+    ImFont* bold = nullptr; // Segoe UI Semibold
+    ImFont* din = nullptr;  // Bahnschrift: wordmark, labels and readouts
+    ImFont* mono = nullptr; // Cascadia Mono: log
 };
 
 Fonts load_fonts() {
     ImGuiIO& io = ImGui::GetIO();
     Fonts f;
-    std::error_code ec;
-    if (std::filesystem::exists(L"C:\\Windows\\Fonts\\segoeui.ttf", ec)) {
-        f.body = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f);
-    }
+    auto load = [&](const wchar_t* wpath, const char* path) -> ImFont* {
+        std::error_code ec;
+        return std::filesystem::exists(wpath, ec) ? io.Fonts->AddFontFromFileTTF(path, 16.0f) : nullptr;
+    };
+    f.body = load(L"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\segoeui.ttf");
     if (!f.body) f.body = io.Fonts->AddFontDefault();
-    if (std::filesystem::exists(L"C:\\Windows\\Fonts\\seguisb.ttf", ec)) {
-        f.bold = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf", 16.0f);
-    }
+    f.bold = load(L"C:\\Windows\\Fonts\\seguisb.ttf", "C:\\Windows\\Fonts\\seguisb.ttf");
     if (!f.bold) f.bold = f.body;
+    f.din = load(L"C:\\Windows\\Fonts\\bahnschrift.ttf", "C:\\Windows\\Fonts\\bahnschrift.ttf");
+    if (!f.din) f.din = f.bold;
+    f.mono = load(L"C:\\Windows\\Fonts\\CascadiaMono.ttf", "C:\\Windows\\Fonts\\CascadiaMono.ttf");
+    if (!f.mono) f.mono = load(L"C:\\Windows\\Fonts\\consola.ttf", "C:\\Windows\\Fonts\\consola.ttf");
+    if (!f.mono) f.mono = f.body;
     return f;
 }
 
@@ -508,8 +601,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = static_cast<LONG>(420 * g_dpi_scale);
-            mmi->ptMinTrackSize.y = static_cast<LONG>(480 * g_dpi_scale);
+            mmi->ptMinTrackSize.x = static_cast<LONG>(520 * g_dpi_scale);
+            mmi->ptMinTrackSize.y = static_cast<LONG>(560 * g_dpi_scale);
             return 0;
         }
         case WM_DPICHANGED: {
@@ -532,6 +625,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+float dp(float v) { return v * g_dpi_scale; }
+
 // ---------------------------------------------------------------------------------------------
 // The panel
 // ---------------------------------------------------------------------------------------------
@@ -540,12 +635,20 @@ public:
     Panel(Shared& sh, HostServer& server, Settings& settings, Fonts fonts)
         : sh_(sh), server_(server), settings_(settings), fonts_(fonts), palette_(resolve_palette(settings.theme)) {
         ips_ = local_ipv4_addresses();
-        refresh_displays();
     }
 
     const Palette& palette() const { return palette_; }
     bool consume_theme_dirty() { return std::exchange(theme_dirty_, false); }
     void refresh_palette() { palette_ = resolve_palette(settings_.theme); }
+
+    void release_gpu() {
+        preview_.stop();
+        if (preview_srv_) preview_srv_->Release();
+        if (preview_tex_) preview_tex_->Release();
+        preview_srv_ = nullptr;
+        preview_tex_ = nullptr;
+        tex_w_ = tex_h_ = 0;
+    }
 
     void start_server() {
         std::string err;
@@ -559,7 +662,7 @@ public:
     void stop_server() {
         server_.stop();
         set_running(false);
-        post_task("Cerrando el tunel USB", [this] {
+        post_task("Cerrando el túnel USB", [this] {
             std::vector<std::string> serials;
             std::optional<std::filesystem::path> adb_path;
             {
@@ -580,39 +683,124 @@ public:
         start_server();
     }
 
+    // Redraw often while the live picture runs or the stage is animating.
+    bool wants_fast_redraw() const { return preview_.running() || animating_; }
+    void pause_preview() { preview_.stop(); }
+
     void draw() {
         poll_log();
+        const Snap s = snapshot();
+        update_live_preview(s);
+        update_preview_texture();
         const LiveStats st = server_.stats();
+        if (st.state == LiveStats::State::Streaming && st.screen_w_mm > 0 && st.screen_h_mm > 0 &&
+            (settings_.tablet_w_mm != st.screen_w_mm || settings_.tablet_h_mm != st.screen_h_mm)) {
+            settings_.tablet_w_mm = st.screen_w_mm;
+            settings_.tablet_h_mm = st.screen_h_mm;
+            save_settings(settings_); // only the file: the stream config did not change
+        }
         if (st.sample_id != last_sample_ && st.state == LiveStats::State::Streaming) {
             last_sample_ = st.sample_id;
             fps_hist_[hist_pos_] = static_cast<float>(st.fps);
-            mbps_hist_[hist_pos_] = static_cast<float>(st.mbps);
             hist_pos_ = (hist_pos_ + 1) % kHist;
+            if (hist_count_ < kHist) ++hist_count_;
         }
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->WorkPos);
         ImGui::SetNextWindowSize(vp->WorkSize);
         ImGui::Begin("##root", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoBringToFrontOnFocus);
+        ImGui::PushFont(fonts_.body, 0.0f);
         draw_topbar(st);
-        draw_hero_canvas(st);
-        draw_notice();
-        draw_segmented_tabs();
-        ImGui::Spacing();
-        switch (active_tab_) {
-            case 0: draw_tab_screens(st); break;
-            case 1: draw_tab_devices(st); break;
-            case 2: draw_tab_perf(st); break;
-            case 3: draw_tab_quality(st); break;
-            case 4: draw_tab_system(); break;
+        ImGui::Dummy(ImVec2(0, dp(6)));
+        const float avail_w = ImGui::GetContentRegionAvail().x;
+        if (avail_w >= dp(1080)) {
+            // Wide window: the stage takes the left and the full height; the rest is a column.
+            const float side_w = std::clamp(avail_w * 0.34f, dp(420), dp(560));
+            const float gap = dp(28);
+            const float h = std::max(dp(320), ImGui::GetContentRegionAvail().y - dp(2));
+            draw_stage(st, s, avail_w - side_w - gap, h);
+            ImGui::SameLine(0, gap);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+            if (ImGui::BeginChild("##side", ImVec2(side_w, h))) {
+                draw_notice(s);
+                draw_telemetry(st);
+                ImGui::Dummy(ImVec2(0, dp(8)));
+                draw_sections(st, s);
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        } else {
+            // Height follows the shape of the arrangement (taller when the tablet is above/below).
+            const float fit_h = (avail_w - dp(160)) * layout_aspect_ + dp(122);
+            draw_stage(st, s, avail_w, std::clamp(fit_h, dp(260), dp(520)));
+            draw_notice(s);
+            draw_telemetry(st);
+            ImGui::Dummy(ImVec2(0, dp(8)));
+            draw_sections(st, s);
         }
+        ImGui::PopFont();
         ImGui::End();
+    }
+
+    // Deferred restart requested from a worker (resolution change) or a button.
+    void tick() {
+        if (restart_pending_.exchange(false) && server_.running()) restart_server();
     }
 
 private:
     static constexpr int kHist = 90;
+
+    struct Snap {
+        VirtualDisplayStatus vdd;
+        std::vector<DisplayInfo> displays;
+        std::vector<AdbDevice> devices;
+        std::map<std::string, bool> installed;
+        std::optional<std::filesystem::path> adb_path;
+        std::optional<bool> firewall_ok;
+        std::string busy;
+        std::string notice;
+        bool notice_error = false;
+        Clock::time_point notice_at{};
+        const AdbDevice* usb() const {
+            for (const auto& d : devices) {
+                if (d.usb && d.state == "device") return &d;
+            }
+            return nullptr;
+        }
+        const AdbDevice* pending_usb() const {
+            for (const auto& d : devices) {
+                if (d.usb && d.state != "device") return &d;
+            }
+            return nullptr;
+        }
+        bool has_recommended_mode() const {
+            return std::any_of(vdd.modes.begin(), vdd.modes.end(),
+                               [](const DisplayMode& m) { return m.width == 1728 && m.height == 1080; });
+        }
+        bool needs_setup() const {
+            return !vdd.driver_present || (firewall_ok.has_value() && !*firewall_ok) || !has_recommended_mode();
+        }
+    };
+
+    Snap snapshot() {
+        Snap s;
+        std::lock_guard lock(sh_.mtx);
+        s.vdd = sh_.vdd;
+        s.displays = sh_.displays;
+        s.devices = sh_.devices;
+        s.installed = sh_.app_installed;
+        s.adb_path = sh_.adb_path;
+        s.firewall_ok = sh_.firewall_ok;
+        s.busy = sh_.busy;
+        s.notice = sh_.notice;
+        s.notice_error = sh_.notice_error;
+        s.notice_at = sh_.notice_at;
+        return s;
+    }
 
     void set_running(bool r) {
         {
@@ -624,7 +812,7 @@ private:
         }
         sh_.cv.notify_all();
         fps_hist_.fill(0);
-        mbps_hist_.fill(0);
+        hist_count_ = 0;
     }
 
     void post_task(std::string label, std::function<void()> fn) {
@@ -649,10 +837,6 @@ private:
         sh_.auto_usb = settings_.auto_usb;
     }
 
-    void refresh_displays() {
-        displays_ = enumerate_displays();
-    }
-
     void poll_log() {
         std::vector<std::string> fresh;
         log_seq_ = LogSink::instance().copy_since(log_seq_, fresh);
@@ -662,11 +846,195 @@ private:
         while (log_.size() > 1500) log_.pop_front();
     }
 
-    // --- widgets -----------------------------------------------------------------------------
-    void section_title(const char* text) {
-        ImGui::PushFont(fonts_.bold, 0.0f);
-        ImGui::TextUnformatted(text);
-        ImGui::PopFont();
+    // Live picture of the virtual monitor with Windows.Graphics.Capture (GPU). Falls back to the
+    // GDI thread if the API is not available.
+    void update_live_preview(const Snap& s) {
+        const DisplayInfo* glass = nullptr;
+        for (const auto& d : s.displays) {
+            if (d.is_virtual) glass = &d;
+        }
+        if (!glass || use_gdi_) {
+            if (preview_.running()) preview_.stop();
+            return;
+        }
+        if (!preview_.running() || preview_device_ != glass->device_name) {
+            preview_device_ = glass->device_name;
+            HMONITOR mon = monitor_from_device_name(glass->device_name);
+            std::string err;
+            if (!mon) return;
+            if (!MonitorPreview::supported() || !preview_.start(g_gfx.device, mon, err)) {
+                std::cout << "[preview] Windows Graphics Capture no disponible (" << err << "); uso GDI.\n";
+                use_gdi_ = true;
+                return;
+            }
+        }
+        preview_.update(g_gfx.ctx);
+    }
+
+    // Copies the newest GDI picture of the virtual monitor into a D3D11 texture.
+    void update_preview_texture() {
+        std::vector<uint8_t> px;
+        int w = 0, h = 0;
+        {
+            std::lock_guard lock(sh_.mtx);
+            if (sh_.preview_seq == preview_seen_ || sh_.preview_px.empty()) return;
+            preview_seen_ = sh_.preview_seq;
+            px = sh_.preview_px;
+            w = sh_.preview_w;
+            h = sh_.preview_h;
+        }
+        if (!g_gfx.device) return;
+        if (w != tex_w_ || h != tex_h_ || !preview_tex_) {
+            release_gpu();
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(w);
+            td.Height = static_cast<UINT>(h);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DYNAMIC;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(g_gfx.device->CreateTexture2D(&td, nullptr, &preview_tex_))) return;
+            if (FAILED(g_gfx.device->CreateShaderResourceView(preview_tex_, nullptr, &preview_srv_))) {
+                release_gpu();
+                return;
+            }
+            tex_w_ = w;
+            tex_h_ = h;
+        }
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(g_gfx.ctx->Map(preview_tex_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            const size_t row = static_cast<size_t>(w) * 4;
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(static_cast<uint8_t*>(m.pData) + y * m.RowPitch, px.data() + y * row, row);
+            }
+            g_gfx.ctx->Unmap(preview_tex_, 0);
+        }
+    }
+
+    // --- drawing helpers ---------------------------------------------------------------------
+    ImU32 u32(const ImVec4& c, float alpha = 1.0f) const {
+        ImVec4 x = c;
+        x.w *= alpha;
+        return ImGui::ColorConvertFloat4ToU32(x);
+    }
+
+    static float text_w(ImFont* f, float size_px, std::string_view t) {
+        return f->CalcTextSizeA(size_px, FLT_MAX, 0.0f, t.data(), t.data() + t.size()).x;
+    }
+
+    // Draws text with extra letter spacing (dl == nullptr only measures). Returns the width.
+    static float tracked(ImDrawList* dl, ImFont* font, float size_px, ImVec2 pos, ImU32 color, std::string_view text,
+                         float tracking_px) {
+        float x = pos.x;
+        size_t i = 0;
+        while (i < text.size()) {
+            const auto c = static_cast<unsigned char>(text[i]);
+            size_t n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            n = std::min(n, text.size() - i);
+            const char* b = text.data() + i;
+            if (dl) dl->AddText(font, size_px, ImVec2(x, pos.y), color, b, b + n);
+            x += font->CalcTextSizeA(size_px, FLT_MAX, 0.0f, b, b + n).x + tracking_px;
+            i += n;
+        }
+        return text.empty() ? 0.0f : x - pos.x - tracking_px;
+    }
+
+    // Small uppercase label (Bahnschrift, tracked, muted by default).
+    float label(ImDrawList* dl, ImVec2 pos, std::string_view text, ImU32 color) {
+        return tracked(dl, fonts_.din, dp(10.5f), pos, color, text, dp(1.3f));
+    }
+    float label_w(std::string_view text) { return tracked(nullptr, fonts_.din, dp(10.5f), {}, 0, text, dp(1.3f)); }
+
+    static void dashed_line(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 c, float dash, float th) {
+        const float len = std::hypot(b.x - a.x, b.y - a.y);
+        if (len <= 0.0f) return;
+        const float dx = (b.x - a.x) / len, dy = (b.y - a.y) / len;
+        for (float t = 0.0f; t < len; t += dash * 2.0f) {
+            const float t2 = std::min(len, t + dash);
+            dl->AddLine(ImVec2(a.x + dx * t, a.y + dy * t), ImVec2(a.x + dx * t2, a.y + dy * t2), c, th);
+        }
+    }
+
+    static void dashed_rect(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 c, float dash, float th) {
+        dashed_line(dl, a, ImVec2(b.x, a.y), c, dash, th);
+        dashed_line(dl, ImVec2(b.x, a.y), b, c, dash, th);
+        dashed_line(dl, b, ImVec2(a.x, b.y), c, dash, th);
+        dashed_line(dl, ImVec2(a.x, b.y), a, c, dash, th);
+    }
+
+    // L-shaped corner marks just outside a rectangle, like a camera viewfinder.
+    static void viewfinder(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 c, float off, float len, float th) {
+        const float l = a.x - off, t = a.y - off, r = b.x + off, bt = b.y + off;
+        dl->AddLine(ImVec2(l, t), ImVec2(l + len, t), c, th);
+        dl->AddLine(ImVec2(l, t), ImVec2(l, t + len), c, th);
+        dl->AddLine(ImVec2(r, t), ImVec2(r - len, t), c, th);
+        dl->AddLine(ImVec2(r, t), ImVec2(r, t + len), c, th);
+        dl->AddLine(ImVec2(l, bt), ImVec2(l + len, bt), c, th);
+        dl->AddLine(ImVec2(l, bt), ImVec2(l, bt - len), c, th);
+        dl->AddLine(ImVec2(r, bt), ImVec2(r - len, bt), c, th);
+        dl->AddLine(ImVec2(r, bt), ImVec2(r, bt - len), c, th);
+    }
+
+    // Technical-drawing dimension: line with end ticks and the value in the middle.
+    // Dimension line with end ticks. Horizontal: text centred on the line. Vertical: the text sits
+    // beside the line on the outer side (side < 0 left, > 0 right), one value per row.
+    void dimension(ImDrawList* dl, ImVec2 a, ImVec2 b, const std::string& text, int side = 0) {
+        const ImU32 c = u32(palette_.muted, 0.9f);
+        const bool horiz = std::abs(b.y - a.y) < 0.5f;
+        const float tick = dp(4);
+        dl->AddLine(a, b, c, 1.0f);
+        if (horiz) {
+            dl->AddLine(ImVec2(a.x, a.y - tick), ImVec2(a.x, a.y + tick), c, 1.0f);
+            dl->AddLine(ImVec2(b.x, b.y - tick), ImVec2(b.x, b.y + tick), c, 1.0f);
+        } else {
+            dl->AddLine(ImVec2(a.x - tick, a.y), ImVec2(a.x + tick, a.y), c, 1.0f);
+            dl->AddLine(ImVec2(b.x - tick, b.y), ImVec2(b.x + tick, b.y), c, 1.0f);
+        }
+        const float fs = dp(11);
+        const ImVec2 mid((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+        if (!horiz && side != 0) {
+            std::vector<std::string> rows;
+            for (size_t start = 0;;) {
+                const size_t dot = text.find(" · ", start);
+                rows.push_back(text.substr(start, dot == std::string::npos ? std::string::npos : dot - start));
+                if (dot == std::string::npos) break;
+                start = dot + std::strlen(" · ");
+            }
+            const float lh = fs + dp(3);
+            float y = mid.y - lh * static_cast<float>(rows.size()) * 0.5f;
+            for (const auto& r : rows) {
+                const float rw = text_w(fonts_.din, fs, r);
+                const float x = side > 0 ? a.x + dp(6) : a.x - dp(6) - rw;
+                dl->AddText(fonts_.din, fs, ImVec2(x, y), c, r.c_str());
+                y += lh;
+            }
+            return;
+        }
+        const float tw = text_w(fonts_.din, fs, text);
+        dl->AddRectFilled(ImVec2(mid.x - tw * 0.5f - dp(4), mid.y - fs * 0.5f - dp(1)),
+                          ImVec2(mid.x + tw * 0.5f + dp(4), mid.y + fs * 0.5f + dp(1)), u32(palette_.well));
+        dl->AddText(fonts_.din, fs, ImVec2(mid.x - tw * 0.5f, mid.y - fs * 0.55f), c, text.c_str());
+    }
+
+    void draw_logo_mark(ImDrawList* dl, ImVec2 p, float s) {
+        const ImU32 c_left = u32(palette_.muted);
+        const ImU32 c_right = u32(palette_.text);
+        const ImU32 c_acc = u32(palette_.accent);
+        const float t = std::max(1.6f, s * 0.085f);
+        dl->AddRect(ImVec2(p.x + s * 0.06f, p.y + s * 0.24f), ImVec2(p.x + s * 0.56f, p.y + s * 0.68f), c_left,
+                    s * 0.08f, 0, t);
+        dl->AddRect(ImVec2(p.x + s * 0.62f, p.y + s * 0.14f), ImVec2(p.x + s * 0.94f, p.y + s * 0.84f), c_right,
+                    s * 0.08f, 0, t);
+        const float cy = p.y + s * 0.48f;
+        const float x0 = p.x + s * 0.36f;
+        const float x1 = p.x + s * 0.72f;
+        const float aw = s * 0.14f;
+        dl->AddLine(ImVec2(x0, cy), ImVec2(x1, cy), c_acc, t * 1.15f);
+        dl->AddLine(ImVec2(x1, cy), ImVec2(x1 - aw, cy - aw), c_acc, t * 1.15f);
+        dl->AddLine(ImVec2(x1, cy), ImVec2(x1 - aw, cy + aw), c_acc, t * 1.15f);
     }
 
     void dim_text(const std::string& text) {
@@ -675,512 +1043,886 @@ private:
         ImGui::PopStyleColor();
     }
 
-    void status_dot(const ImVec4& color) {
-        const float r = ImGui::GetFontSize() * 0.28f;
+    void status_line(const ImVec4& dot, const std::string& text, const ImVec4* text_color = nullptr) {
+        const float r = dp(3.5f);
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float h = ImGui::GetTextLineHeight();
-        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + h * 0.5f), r,
-                                                    ImGui::ColorConvertFloat4ToU32(color));
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + h * 0.5f), r, u32(dot));
         ImGui::Dummy(ImVec2(r * 2, h));
-        ImGui::SameLine();
+        ImGui::SameLine(0, dp(8));
+        if (text_color) ImGui::PushStyleColor(ImGuiCol_Text, *text_color);
+        ImGui::TextWrapped("%s", text.c_str());
+        if (text_color) ImGui::PopStyleColor();
     }
 
-    bool colored_button(const char* label, const ImVec4& base, const ImVec4& hover, const ImVec4& active,
+    bool colored_button(const char* lbl, const ImVec4& base, const ImVec4& hover, const ImVec4& active,
                         const ImVec2& size, const ImVec4& text) {
         ImGui::PushStyleColor(ImGuiCol_Button, base);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hover);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, active);
         ImGui::PushStyleColor(ImGuiCol_Text, text);
-        const bool r = ImGui::Button(label, size);
+        const bool r = ImGui::Button(lbl, size);
         ImGui::PopStyleColor(4);
         return r;
     }
 
-    bool begin_card(const char* id) {
-        return ImGui::BeginChild(id, ImVec2(0, 0),
-                                 ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
-                                     ImGuiChildFlags_AlwaysUseWindowPadding);
-    }
-    void end_card() { ImGui::EndChild(); }
-
-    bool busy() {
-        std::lock_guard lock(sh_.mtx);
-        return !sh_.busy.empty();
+    bool primary_button(const char* lbl) {
+        return colored_button(lbl, palette_.accent, palette_.accent_hi, palette_.accent, ImVec2(0, 0),
+                              palette_.on_accent);
     }
 
-    void draw_logo_mark(float size) {
+    // Uppercase label on its own line inside a section (e.g. "USB", "WI-FI").
+    void sub_label(std::string_view text) {
         const ImVec2 p = ImGui::GetCursorScreenPos();
-        auto* dl = ImGui::GetWindowDrawList();
-        const ImU32 c_left = ImGui::ColorConvertFloat4ToU32(palette_.muted);
-        const ImU32 c_right = ImGui::ColorConvertFloat4ToU32(palette_.text);
-        const ImU32 c_acc = ImGui::ColorConvertFloat4ToU32(palette_.accent);
-        const float s = size;
-        const float t = std::max(1.6f, s * 0.085f);
-        dl->AddRect(ImVec2(p.x + s * 0.06f, p.y + s * 0.24f), ImVec2(p.x + s * 0.56f, p.y + s * 0.68f), c_left,
-                    s * 0.10f, 0, t);
-        dl->AddRect(ImVec2(p.x + s * 0.62f, p.y + s * 0.14f), ImVec2(p.x + s * 0.94f, p.y + s * 0.84f), c_right,
-                    s * 0.10f, 0, t);
-        const float cy = p.y + s * 0.48f;
-        const float x0 = p.x + s * 0.36f;
-        const float x1 = p.x + s * 0.72f;
-        const float aw = s * 0.14f;
-        dl->AddLine(ImVec2(x0, cy), ImVec2(x1, cy), c_acc, t * 1.15f);
-        dl->AddLine(ImVec2(x1, cy), ImVec2(x1 - aw, cy - aw), c_acc, t * 1.15f);
-        dl->AddLine(ImVec2(x1, cy), ImVec2(x1 - aw, cy + aw), c_acc, t * 1.15f);
-        ImGui::Dummy(ImVec2(s, s));
+        const float w = label(ImGui::GetWindowDrawList(), p, text, u32(palette_.muted));
+        ImGui::Dummy(ImVec2(w, dp(14)));
     }
 
-    // --- Topbar ------------------------------------------------------------------------------
+    // --- Top bar -----------------------------------------------------------------------------
     void draw_topbar(const LiveStats& st) {
-        const float icon_sz = ImGui::GetFrameHeight() * 0.88f;
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - icon_sz) * 0.5f);
-        draw_logo_mark(icon_sz);
-        ImGui::SameLine(0, 10);
-        ImGui::PushFont(fonts_.bold, ImGui::GetStyle().FontSizeBase * 1.32f);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Sideglass");
-        ImGui::PopFont();
-        ImGui::SameLine(0, 12);
-
-        std::string pill = "Detenido";
-        ImVec4 p_col = palette_.muted;
-        ImVec4 p_bg = palette_.surface_hi;
-        if (st.state == LiveStats::State::Waiting) {
-            pill = "Esperando tablet";
-            p_col = palette_.warn;
-        } else if (st.state == LiveStats::State::Streaming) {
-            pill = std::format("En vivo · {:.0f} fps", st.fps);
-            p_col = palette_.ok;
-            p_bg = palette_.ok_soft;
-        }
-        const ImVec2 ts = ImGui::CalcTextSize(pill.c_str());
-        const float dot = ImGui::GetFontSize() * 0.48f;
-        const float pad_x = ImGui::GetStyle().FramePadding.x;
-        const float pad_y = ImGui::GetStyle().FramePadding.y * 0.65f;
-        const float pill_w = ts.x + dot + pad_x * 2.6f;
-        const float pill_h = ts.y + pad_y * 2.0f;
-        const ImVec2 pp = ImGui::GetCursorScreenPos();
         auto* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(pp, ImVec2(pp.x + pill_w, pp.y + pill_h), ImGui::ColorConvertFloat4ToU32(p_bg),
-                          pill_h * 0.5f);
-        dl->AddCircleFilled(ImVec2(pp.x + pad_x + dot * 0.5f, pp.y + pill_h * 0.5f), dot * 0.5f,
-                            ImGui::ColorConvertFloat4ToU32(p_col));
-        dl->AddText(ImVec2(pp.x + pad_x * 1.8f + dot, pp.y + pad_y), ImGui::ColorConvertFloat4ToU32(p_col),
-                    pill.c_str());
-        ImGui::Dummy(ImVec2(pill_w, pill_h));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float h = dp(36);
 
-        const float btn_w = ImGui::CalcTextSize("Detener").x + pad_x * 3.2f;
-        const float theme_w = ImGui::CalcTextSize("Oscuro").x + pad_x * 2.2f;
-        const float right = ImGui::GetWindowContentRegionMax().x;
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(right - btn_w - theme_w - ImGui::GetStyle().ItemSpacing.x);
-        if (ImGui::Button(palette_.is_dark ? "Claro" : "Oscuro", ImVec2(theme_w, 0))) {
-            settings_.theme = palette_.is_dark ? 2 : 1;
-            palette_ = resolve_palette(settings_.theme);
-            theme_dirty_ = true;
-            settings_changed();
+        const float logo = dp(24);
+        draw_logo_mark(dl, ImVec2(p.x, p.y + (h - logo) * 0.5f), logo);
+        const float wm = dp(17);
+        float x = p.x + logo + dp(12);
+        x += tracked(dl, fonts_.din, wm, ImVec2(x, p.y + (h - wm) * 0.5f - dp(1)), u32(palette_.text), "SIDEGLASS",
+                     dp(3.4f));
+        tracked(dl, fonts_.din, dp(11), ImVec2(x + dp(10), p.y + (h - dp(11)) * 0.5f), u32(palette_.muted),
+                kVersionLabel, dp(0.5f));
+
+        // Single action: INICIAR (filled cyan) / DETENER (red outline).
+        const bool stopped = st.state == LiveStats::State::Stopped;
+        const char* act = stopped ? "INICIAR" : "DETENER";
+        const float afs = dp(12.5f);
+        const float atw = tracked(nullptr, fonts_.din, afs, {}, 0, act, dp(1.8f));
+        const float icon = dp(8);
+        const float bw = atw + icon + dp(42);
+        const ImVec2 b0(p.x + w - bw, p.y + dp(2));
+        const ImVec2 b1(p.x + w, p.y + h - dp(2));
+        ImGui::SetCursorScreenPos(b0);
+        const bool clicked = ImGui::InvisibleButton("##primary", ImVec2(b1.x - b0.x, b1.y - b0.y));
+        const bool hov = ImGui::IsItemHovered();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const ImVec4 fg = stopped ? palette_.on_accent : palette_.danger;
+        if (stopped) {
+            dl->AddRectFilled(b0, b1, u32(hov ? palette_.accent_hi : palette_.accent), dp(4));
+        } else {
+            dl->AddRectFilled(b0, b1, u32(palette_.danger, hov ? 0.16f : 0.06f), dp(4));
+            dl->AddRect(b0, b1, u32(palette_.danger, 0.85f), dp(4), 0, dp(1.2f));
         }
-        ImGui::SameLine();
-        if (st.state == LiveStats::State::Stopped) {
-            if (colored_button("Iniciar", palette_.accent, palette_.accent_hi, palette_.accent, ImVec2(btn_w, 0),
-                               palette_.on_accent)) {
-                start_server();
-            }
-        } else if (colored_button("Detener", palette_.danger_dk, palette_.danger, palette_.danger_dk,
-                                  ImVec2(btn_w, 0), rgb(255, 255, 255))) {
-            stop_server();
+        const float ix = b0.x + dp(16);
+        const float cy = (b0.y + b1.y) * 0.5f;
+        if (stopped) {
+            dl->AddTriangleFilled(ImVec2(ix, cy - icon * 0.6f), ImVec2(ix, cy + icon * 0.6f),
+                                  ImVec2(ix + icon, cy), u32(fg));
+        } else {
+            dl->AddRectFilled(ImVec2(ix, cy - icon * 0.5f), ImVec2(ix + icon, cy + icon * 0.5f), u32(fg), dp(1));
         }
+        tracked(dl, fonts_.din, afs, ImVec2(ix + icon + dp(10), cy - afs * 0.55f), u32(fg), act, dp(1.8f));
+        if (clicked) {
+            if (stopped) start_server();
+            else stop_server();
+        }
+
+        // Status, to the left of the action.
+        std::string status = "DETENIDO";
+        ImVec4 sc = palette_.muted;
+        if (st.state == LiveStats::State::Waiting) {
+            status = "ESPERANDO TABLET";
+            sc = palette_.warn;
+        } else if (st.state == LiveStats::State::Streaming) {
+            status = st.udp ? "EN VIVO · WI-FI" : "EN VIVO · USB";
+            sc = palette_.ok;
+        }
+        const float sfs = dp(11.5f);
+        const float sw = tracked(nullptr, fonts_.din, sfs, {}, 0, status, dp(1.5f));
+        const float sx = b0.x - dp(22) - sw;
+        float dot_a = 1.0f;
+        if (st.state == LiveStats::State::Streaming) {
+            dot_a = 0.55f + 0.45f * std::sin(static_cast<float>(ImGui::GetTime()) * 4.0f);
+        }
+        dl->AddCircleFilled(ImVec2(sx - dp(10), cy), dp(3.5f), u32(sc, dot_a));
+        tracked(dl, fonts_.din, sfs, ImVec2(sx, cy - sfs * 0.55f), u32(sc), status, dp(1.5f));
+
+        ImGui::SetCursorScreenPos(p);
+        ImGui::Dummy(ImVec2(w, h));
     }
 
-    // --- Hero Canvas (Opción B) --------------------------------------------------------------
-    void draw_hero_canvas(const LiveStats& st) {
-        VirtualDisplayStatus vdd;
-        std::vector<AdbDevice> devs;
-        {
-            std::lock_guard lock(sh_.mtx);
-            vdd = sh_.vdd;
-            devs = sh_.devices;
-        }
-        const AdbDevice* usb = nullptr;
-        for (const auto& d : devs) {
-            if (d.usb && d.state == "device") {
-                usb = &d;
+    // --- Stage: the displays to scale, the virtual one is the "glass" ------------------------
+    struct StageBox {
+        std::string key;
+        float x = 0, y = 0, w = 0, h = 0; // desktop coordinates (animated)
+        int real_w = 0, real_h = 0;       // pixels, for the dimension labels
+        float mm_w = 0, mm_h = 0;         // physical size (0 = unknown)
+        bool glass = false;
+        bool primary = false;
+        bool phantom = false; // virtual monitor off: dashed placeholder
+        int number = 0;
+    };
+
+    // Same placement rule as set_display_position() so the drawing does not jump when Windows
+    // reports the new arrangement.
+    static void place_glass(StageBox& g, const StageBox& prim, DisplayPosition pos) {
+        switch (pos) {
+            case DisplayPosition::Right:
+                g.x = prim.x + prim.w;
+                g.y = prim.y + std::trunc((prim.h - g.h) / 2);
                 break;
-            }
+            case DisplayPosition::Left:
+                g.x = prim.x - g.w;
+                g.y = prim.y + std::trunc((prim.h - g.h) / 2);
+                break;
+            case DisplayPosition::Top:
+                g.x = prim.x + std::trunc((prim.w - g.w) / 2);
+                g.y = prim.y - g.h;
+                break;
+            case DisplayPosition::Bottom:
+                g.x = prim.x + std::trunc((prim.w - g.w) / 2);
+                g.y = prim.y + prim.h;
+                break;
         }
-
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, palette_.well);
-        if (ImGui::BeginChild("hero_canvas", ImVec2(0, ImGui::GetFrameHeight() * 6.0f), ImGuiChildFlags_Borders)) {
-            const ImVec2 p0 = ImGui::GetWindowPos();
-            const ImVec2 sz = ImGui::GetWindowSize();
-            auto* dl = ImGui::GetWindowDrawList();
-            const ImU32 dot_col = ImGui::ColorConvertFloat4ToU32(palette_.dot);
-            const float step = 16.0f * g_dpi_scale;
-            for (float gx = p0.x + step * 0.6f; gx < p0.x + sz.x - 4.0f; gx += step) {
-                for (float gy = p0.y + step * 0.6f; gy < p0.y + sz.y - 4.0f; gy += step) {
-                    dl->AddCircleFilled(ImVec2(gx, gy), 1.1f * g_dpi_scale, dot_col);
-                }
-            }
-
-            if (ImGui::BeginTable("hero_split", 2, ImGuiTableFlags_SizingStretchProp)) {
-                ImGui::TableSetupColumn("diag", ImGuiTableColumnFlags_WidthStretch, 1.38f);
-                ImGui::TableSetupColumn("info", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-                ImGui::TableNextColumn();
-
-                // Schematic Monitor 1 <-> Sideglass respecting vdd.position
-                const ImVec2 cp = ImGui::GetCursorScreenPos();
-                const float col_w = ImGui::GetContentRegionAvail().x;
-                const float btn_h = ImGui::GetFrameHeight();
-                const float diag_h = std::max(72.0f * g_dpi_scale, ImGui::GetContentRegionAvail().y - btn_h - 8.0f * g_dpi_scale);
-
-                const bool vert = (vdd.position == DisplayPosition::Top || vdd.position == DisplayPosition::Bottom);
-                const float m1_w = (vert ? 104.0f : 110.0f) * g_dpi_scale;
-                const float m1_h = (vert ? 44.0f : 64.0f) * g_dpi_scale;
-                const float sg_w = (vert ? 90.0f : 92.0f) * g_dpi_scale;
-                const float sg_h = (vert ? 38.0f : 56.0f) * g_dpi_scale;
-                const float gap = (vert ? 12.0f : 20.0f) * g_dpi_scale;
-
-                float x1 = cp.x, y1 = cp.y, x2 = cp.x, y2 = cp.y;
-                if (vdd.position == DisplayPosition::Right) {
-                    const float total_w = m1_w + gap + sg_w;
-                    x1 = cp.x + std::max(0.0f, (col_w - total_w) * 0.5f);
-                    y1 = cp.y + std::max(0.0f, (diag_h - m1_h) * 0.5f);
-                    x2 = x1 + m1_w + gap;
-                    y2 = y1 + (m1_h - sg_h) * 0.5f;
-                } else if (vdd.position == DisplayPosition::Left) {
-                    const float total_w = sg_w + gap + m1_w;
-                    x2 = cp.x + std::max(0.0f, (col_w - total_w) * 0.5f);
-                    y1 = cp.y + std::max(0.0f, (diag_h - m1_h) * 0.5f);
-                    x1 = x2 + sg_w + gap;
-                    y2 = y1 + (m1_h - sg_h) * 0.5f;
-                } else if (vdd.position == DisplayPosition::Top) {
-                    const float total_h = sg_h + gap + m1_h;
-                    y2 = cp.y + std::max(0.0f, (diag_h - total_h) * 0.5f);
-                    y1 = y2 + sg_h + gap;
-                    x1 = cp.x + std::max(0.0f, (col_w - m1_w) * 0.5f);
-                    x2 = x1 + (m1_w - sg_w) * 0.5f;
-                } else {
-                    const float total_h = m1_h + gap + sg_h;
-                    y1 = cp.y + std::max(0.0f, (diag_h - total_h) * 0.5f);
-                    y2 = y1 + m1_h + gap;
-                    x1 = cp.x + std::max(0.0f, (col_w - m1_w) * 0.5f);
-                    x2 = x1 + (m1_w - sg_w) * 0.5f;
-                }
-
-                // Link line between facing centers
-                const ImVec2 c1(x1 + m1_w * 0.5f, y1 + m1_h * 0.5f);
-                const ImVec2 c2(x2 + sg_w * 0.5f, y2 + sg_h * 0.5f);
-                dl->AddLine(c1, c2, ImGui::ColorConvertFloat4ToU32(vdd.active ? palette_.accent : palette_.muted), 2.0f);
-
-                // Monitor 1
-                dl->AddRectFilled(ImVec2(x1, y1), ImVec2(x1 + m1_w, y1 + m1_h),
-                                  ImGui::ColorConvertFloat4ToU32(palette_.surface), 8.0f * g_dpi_scale);
-                dl->AddRect(ImVec2(x1, y1), ImVec2(x1 + m1_w, y1 + m1_h),
-                            ImGui::ColorConvertFloat4ToU32(palette_.border), 8.0f * g_dpi_scale, 0, 1.2f);
-                std::string m1_res = "Principal";
-                for (const auto& d : displays_) {
-                    if (d.is_primary) {
-                        m1_res = std::format("{}x{}", d.width, d.height);
-                        break;
-                    }
-                }
-                if (vert) {
-                    dl->AddText(ImVec2(x1 + 10.0f * g_dpi_scale, y1 + 6.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(palette_.text), "Monitor 1");
-                    dl->AddText(ImVec2(x1 + 10.0f * g_dpi_scale, y1 + 22.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(palette_.muted), m1_res.c_str());
-                } else {
-                    dl->AddText(ImVec2(x1 + 12.0f * g_dpi_scale, y1 + 14.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(palette_.text), "Monitor 1");
-                    dl->AddText(ImVec2(x1 + 12.0f * g_dpi_scale, y1 + 34.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(palette_.muted), m1_res.c_str());
-                }
-
-                // Sideglass virtual monitor
-                const ImVec4 sg_fill = vdd.active ? palette_.accent_soft : palette_.surface;
-                const ImVec4 sg_bdr = vdd.active ? palette_.accent : palette_.warn;
-                dl->AddRectFilled(ImVec2(x2, y2), ImVec2(x2 + sg_w, y2 + sg_h),
-                                  ImGui::ColorConvertFloat4ToU32(sg_fill), 8.0f * g_dpi_scale);
-                dl->AddRect(ImVec2(x2, y2), ImVec2(x2 + sg_w, y2 + sg_h),
-                            ImGui::ColorConvertFloat4ToU32(sg_bdr), 8.0f * g_dpi_scale, 0, 1.8f);
-                const std::string sg_res = vdd.active
-                    ? std::format("{}x{}", vdd.current.width, vdd.current.height)
-                    : (vdd.driver_present ? "Apagado" : "Sin driver");
-                if (vert) {
-                    dl->AddText(ImVec2(x2 + 10.0f * g_dpi_scale, y2 + 4.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(vdd.active ? palette_.accent : palette_.warn),
-                                "Sideglass");
-                    dl->AddText(ImVec2(x2 + 10.0f * g_dpi_scale, y2 + 19.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(palette_.text), sg_res.c_str());
-                } else {
-                    dl->AddText(ImVec2(x2 + 10.0f * g_dpi_scale, y2 + 10.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(vdd.active ? palette_.accent : palette_.warn),
-                                "Sideglass");
-                    dl->AddText(ImVec2(x2 + 10.0f * g_dpi_scale, y2 + 30.0f * g_dpi_scale),
-                                ImGui::ColorConvertFloat4ToU32(palette_.text), sg_res.c_str());
-                }
-
-                ImGui::Dummy(ImVec2(col_w, diag_h));
-                ImGui::Spacing();
-
-                // Position buttons row
-                struct PosBtn { DisplayPosition pos; const char* label; };
-                static constexpr std::array<PosBtn, 4> kPos = {{
-                    {DisplayPosition::Left, "Izquierda"},
-                    {DisplayPosition::Right, "Derecha"},
-                    {DisplayPosition::Top, "Arriba"},
-                    {DisplayPosition::Bottom, "Abajo"},
-                }};
-                const bool pos_disabled = !vdd.active || busy();
-                const float pos_gap = 6.0f * g_dpi_scale;
-                const float pos_w = (col_w - pos_gap * 3.0f) / 4.0f;
-                ImGui::BeginDisabled(pos_disabled);
-                for (int i = 0; i < 4; ++i) {
-                    if (i > 0) ImGui::SameLine(0, pos_gap);
-                    const bool cur = vdd.active && vdd.position == kPos[i].pos;
-                    if (colored_button(kPos[i].label, cur ? palette_.accent_soft : palette_.surface,
-                                       palette_.surface_hi, palette_.accent_soft, ImVec2(pos_w, 0),
-                                       cur ? palette_.accent : palette_.muted)) {
-                        if (!cur) {
-                            const std::wstring dev = vdd.device;
-                            const DisplayPosition want = kPos[i].pos;
-                            const char* lbl = kPos[i].label;
-                            post_task("Moviendo pantalla virtual", [this, dev, want, lbl] {
-                                std::string err;
-                                const bool ok = set_display_position(dev, want, err);
-                                sh_.set_notice(ok ? std::format("Pantalla movida a: {}.", lbl) : err, !ok);
-                            });
-                        }
-                    }
-                }
-                ImGui::EndDisabled();
-
-                ImGui::TableNextColumn();
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, palette_.surface);
-                if (ImGui::BeginChild("hero_info", ImVec2(0, ImGui::GetContentRegionAvail().y),
-                                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding)) {
-                    if (st.state == LiveStats::State::Streaming) {
-                        status_dot(palette_.ok);
-                        ImGui::PushFont(fonts_.bold, 0.0f);
-                        ImGui::Text("%s", st.udp ? "Wi-Fi (UDP)" : "USB (TCP)");
-                        ImGui::PopFont();
-                        ImGui::Text("%.0f fps  ·  %.1f Mbps", st.fps, st.mbps);
-                        dim_text(std::format("Encode {:.1f} ms  ·  {}x{}", st.enc_ms, st.width, st.height));
-                    } else if (usb) {
-                        status_dot(palette_.ok);
-                        ImGui::PushFont(fonts_.bold, 0.0f);
-                        ImGui::Text("%s", usb->model.empty() ? "Tablet USB" : usb->model.c_str());
-                        ImGui::PopFont();
-                        dim_text("Cable USB listo.");
-                    } else {
-                        status_dot(palette_.muted);
-                        ImGui::PushFont(fonts_.bold, 0.0f);
-                        ImGui::TextUnformatted("Sin tablet USB");
-                        ImGui::PopFont();
-                        dim_text("Conectá por cable o abrí la app en Wi-Fi.");
-                    }
-                }
-                ImGui::EndChild();
-                ImGui::PopStyleColor();
-                ImGui::EndTable();
-            }
-        }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
     }
 
-    void draw_notice() {
-        std::string text, busy_label;
-        bool error = false;
-        Clock::time_point at{};
-        {
-            std::lock_guard lock(sh_.mtx);
-            text = sh_.notice;
-            error = sh_.notice_error;
-            at = sh_.notice_at;
-            busy_label = sh_.busy;
+    // "53,1 cm · 1920 px" when the physical size is known, "1920 px" otherwise.
+    static std::string measure(float mm, int px) {
+        if (mm <= 0) return std::format("{} px", px);
+        std::string cm = std::format("{:.1f}", mm / 10.0f);
+        std::replace(cm.begin(), cm.end(), '.', ',');
+        return std::format("{} cm · {} px", cm, px);
+    }
+    // Diagonal in inches, e.g. " · 23,8\"" (empty when unknown).
+    static std::string diagonal(float mm_w, float mm_h) {
+        if (mm_w <= 0 || mm_h <= 0) return {};
+        std::string in = std::format("{:.1f}", std::hypot(mm_w, mm_h) / 25.4f);
+        if (in.ends_with(".0")) in.resize(in.size() - 2);
+        std::replace(in.begin(), in.end(), '.', ',');
+        return " · " + in + "\"";
+    }
+
+    std::vector<StageBox> target_layout(const Snap& s, std::optional<DisplayPosition> pos) {
+        std::vector<StageBox> v;
+        int n = 0;
+        for (const auto& d : s.displays) {
+            StageBox b;
+            b.key = d.is_virtual ? "glass" : d.device_name;
+            b.x = static_cast<float>(d.left);
+            b.y = static_cast<float>(d.top);
+            b.w = static_cast<float>(d.width);
+            b.h = static_cast<float>(d.height);
+            b.real_w = d.width;
+            b.real_h = d.height;
+            b.mm_w = d.width_mm;
+            b.mm_h = d.height_mm;
+            b.glass = d.is_virtual;
+            b.primary = d.is_primary;
+            b.number = d.is_virtual ? 0 : ++n;
+            v.push_back(std::move(b));
         }
-        if (!busy_label.empty()) {
-            const float t = static_cast<float>(ImGui::GetTime());
-            const int dots = static_cast<int>(t * 3) % 4;
-            ImGui::PushStyleColor(ImGuiCol_Text, palette_.accent);
-            ImGui::TextWrapped("%s%.*s", busy_label.c_str(), dots, "...");
-            ImGui::PopStyleColor();
-        } else if (!text.empty() && Clock::now() - at < std::chrono::seconds(error ? 20 : 8)) {
-            ImGui::PushStyleColor(ImGuiCol_Text, error ? palette_.danger : palette_.ok);
+        int prim = -1, glass = -1;
+        for (int i = 0; i < static_cast<int>(v.size()); ++i) {
+            if (v[i].glass) glass = i;
+            else if (v[i].primary || prim < 0) prim = v[i].primary ? i : (prim < 0 ? i : prim);
+        }
+        if (prim < 0) return v;
+        // Tablet screen size, as the app last reported it (in the same orientation as the glass).
+        float tw = static_cast<float>(settings_.tablet_w_mm), th = static_cast<float>(settings_.tablet_h_mm);
+        if (glass >= 0 && tw > 0 && th > 0 && (v[static_cast<size_t>(glass)].real_w > v[static_cast<size_t>(glass)].real_h) != (tw > th)) {
+            std::swap(tw, th);
+        }
+        if (glass < 0) {
+            StageBox g;
+            g.key = "glass";
+            g.real_w = s.vdd.current.width ? s.vdd.current.width : 1728;
+            g.real_h = s.vdd.current.height ? s.vdd.current.height : 1080;
+            g.w = static_cast<float>(g.real_w);
+            g.h = static_cast<float>(g.real_h);
+            g.glass = true;
+            g.phantom = true;
+            v.push_back(std::move(g));
+            glass = static_cast<int>(v.size()) - 1;
+            if (tw > 0 && th > 0 && (v.back().real_w > v.back().real_h) != (tw > th)) std::swap(tw, th);
+            pos = DisplayPosition::Right;
+        }
+        StageBox& g = v[static_cast<size_t>(glass)];
+        const StageBox& p = v[static_cast<size_t>(prim)];
+        g.mm_w = tw;
+        g.mm_h = th;
+        // Physical scale: with both sizes known, the glass is drawn at its real size relative to
+        // the main monitor (an 11" tablet looks small next to a 27" monitor), glued to its side.
+        const bool physical = p.mm_w > 0 && p.w > 0 && tw > 0 && th > 0;
+        if (physical) {
+            const float mm_per_px = p.mm_w / p.w;
+            g.w = tw / mm_per_px;
+            g.h = th / mm_per_px;
+            if (!pos) pos = s.vdd.position;
+        }
+        if (pos) {
+            place_glass(g, p, *pos);
+            // At physical scale a side-by-side tablet "stands on the desk": bottoms aligned.
+            if (physical && (*pos == DisplayPosition::Left || *pos == DisplayPosition::Right)) g.y = p.y + p.h - g.h;
+        }
+        return v;
+    }
+
+    // Eases every box toward its target (desktop coordinates), so moving the tablet and the
+    // re-fitting of the stage are animated instead of jumping.
+    void animate(std::vector<StageBox>& boxes) {
+        const float dt = std::min(ImGui::GetIO().DeltaTime, 1.0f / 30.0f);
+        const float k = 1.0f - std::exp(-dt * 13.0f);
+        animating_ = false;
+        std::set<std::string> keys;
+        for (auto& b : boxes) {
+            keys.insert(b.key);
+            auto it = anim_.find(b.key);
+            if (it == anim_.end()) {
+                anim_[b.key] = ImVec4(b.x, b.y, b.w, b.h);
+                continue;
+            }
+            ImVec4& a = it->second;
+            a.x += (b.x - a.x) * k;
+            a.y += (b.y - a.y) * k;
+            a.z += (b.w - a.z) * k;
+            a.w += (b.h - a.w) * k;
+            const float diff = std::max({std::abs(b.x - a.x), std::abs(b.y - a.y), std::abs(b.w - a.z), std::abs(b.h - a.w)});
+            if (diff > 2.0f) {
+                animating_ = true;
+            } else {
+                a = ImVec4(b.x, b.y, b.w, b.h);
+            }
+            b.x = a.x;
+            b.y = a.y;
+            b.w = a.z;
+            b.h = a.w;
+        }
+        for (auto it = anim_.begin(); it != anim_.end();) {
+            it = keys.contains(it->first) ? std::next(it) : anim_.erase(it);
+        }
+    }
+
+    // Glass contents: the live picture of the virtual monitor, the cyan frame and the label chip.
+    void draw_glass(ImDrawList* dl, ImVec2 a, ImVec2 c, bool streaming, const std::string& name) {
+        dl->AddRectFilled(a, c, u32(palette_.canvas));
+        ID3D11ShaderResourceView* v = preview_.running() ? preview_.view_for_width(c.x - a.x) : nullptr;
+        if (use_gdi_) {
+            sh_preview_wanted();
+            if (!v) v = preview_srv_;
+        }
+        if (v) {
+            dl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(v))), ImVec2(a.x + 1, a.y + 1),
+                         ImVec2(c.x - 1, c.y - 1), ImVec2(0, 0), ImVec2(1, 1),
+                         IM_COL32(255, 255, 255, streaming ? 255 : 175));
+        } else {
+            dl->PushClipRect(a, c, true);
+            for (float t = -(c.y - a.y); t < c.x - a.x; t += dp(9)) {
+                dl->AddLine(ImVec2(a.x + t, c.y), ImVec2(a.x + t + (c.y - a.y), a.y), u32(palette_.border), 1.0f);
+            }
+            dl->PopClipRect();
+        }
+        dl->AddRect(a, c, u32(palette_.accent), 0.0f, 0, dp(1.5f));
+        viewfinder(dl, a, c, u32(palette_.accent), dp(5), dp(12), dp(2));
+        const float tw = label_w(name);
+        if (c.x - a.x > tw + dp(30) && c.y - a.y > dp(40)) {
+            const ImVec2 q0(a.x + dp(7), a.y + dp(7));
+            const ImVec2 q1(q0.x + tw + dp(14), q0.y + dp(19));
+            dl->AddRectFilled(q0, q1, u32(palette_.canvas, 0.88f), dp(3));
+            label(dl, ImVec2(q0.x + dp(7), q0.y + dp(4)), name, u32(palette_.accent));
+        }
+    }
+
+    void draw_stage(const LiveStats& st, const Snap& s, float w, float h) {
+        auto* dl = ImGui::GetWindowDrawList();
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + w, p0.y + h);
+        dl->AddRectFilled(p0, p1, u32(palette_.well), dp(8));
+        dl->AddRect(p0, p1, u32(palette_.border), dp(8), 0, 1.0f);
+
+        // Registration crosses in the corners.
+        const ImU32 reg = u32(palette_.muted, 0.45f);
+        const float ro = dp(12), rl = dp(4);
+        for (const ImVec2 cr : {ImVec2(p0.x + ro, p0.y + ro), ImVec2(p1.x - ro, p0.y + ro), ImVec2(p0.x + ro, p1.y - ro),
+                                ImVec2(p1.x - ro, p1.y - ro)}) {
+            dl->AddLine(ImVec2(cr.x - rl, cr.y), ImVec2(cr.x + rl + 1, cr.y), reg, 1.0f);
+            dl->AddLine(ImVec2(cr.x, cr.y - rl), ImVec2(cr.x, cr.y + rl + 1), reg, 1.0f);
+        }
+        label(dl, ImVec2(p0.x + dp(26), p0.y + dp(8)), "DISPOSICIÓN DE PANTALLAS", u32(palette_.muted));
+
+        const bool glass_live = std::any_of(s.displays.begin(), s.displays.end(), [](const DisplayInfo& d) { return d.is_virtual; });
+        const bool can_drag = glass_live && s.busy.empty() && s.displays.size() > 1;
+        if (can_drag) {
+            const char* hint = "ARRASTRÁ LA TABLET PARA CAMBIARLA DE LADO";
+            label(dl, ImVec2(p1.x - dp(26) - label_w(hint), p0.y + dp(8)), hint, u32(palette_.muted, 0.75f));
+        }
+
+        // Layout: the real arrangement, or where the tablet is being dragged / was just dropped.
+        if (pending_pos_ && (s.vdd.position == *pending_pos_ || Clock::now() > pending_until_)) pending_pos_.reset();
+        const std::optional<DisplayPosition> layout_pos = drag_target_ ? drag_target_ : pending_pos_;
+        std::vector<StageBox> boxes = target_layout(s, glass_live ? layout_pos : std::nullopt);
+        if (boxes.empty()) {
+            const char* msg = "Buscando pantallas...";
+            const ImVec2 ts = ImGui::CalcTextSize(msg);
+            dl->AddText(ImVec2(p0.x + (w - ts.x) * 0.5f, p0.y + (h - ts.y) * 0.5f), u32(palette_.muted), msg);
+            ImGui::Dummy(ImVec2(w, h));
+            return;
+        }
+        animate(boxes);
+
+        float minx = FLT_MAX, miny = FLT_MAX, maxx = -FLT_MAX, maxy = -FLT_MAX;
+        for (const auto& b : boxes) {
+            minx = std::min(minx, b.x);
+            miny = std::min(miny, b.y);
+            maxx = std::max(maxx, b.x + b.w);
+            maxy = std::max(maxy, b.y + b.h);
+        }
+        layout_aspect_ = (maxy - miny) / std::max(1.0f, maxx - minx);
+        const float ax0 = p0.x + dp(80), ax1 = p1.x - dp(80);
+        const float ay0 = p0.y + dp(58), ay1 = p1.y - dp(64);
+        const float scale = std::min((ax1 - ax0) / std::max(1.0f, maxx - minx), (ay1 - ay0) / std::max(1.0f, maxy - miny));
+        const float ox = ax0 + ((ax1 - ax0) - (maxx - minx) * scale) * 0.5f;
+        const float oy = ay0 + ((ay1 - ay0) - (maxy - miny) * scale) * 0.5f;
+        auto map = [&](float x, float y) { return ImVec2(ox + (x - minx) * scale, oy + (y - miny) * scale); };
+        const float gap = dp(2.5f);
+        auto screen_rect = [&](const StageBox& b, ImVec2& a, ImVec2& c) {
+            a = map(b.x, b.y);
+            c = map(b.x + b.w, b.y + b.h);
+            a.x += gap; a.y += gap; c.x -= gap; c.y -= gap;
+        };
+
+        // Dimensions go on the outer sides of the arrangement.
+        const float ccx = (minx + maxx) * 0.5f, ccy = (miny + maxy) * 0.5f;
+        const float eps_x = (maxx - minx) * 0.02f, eps_y = (maxy - miny) * 0.02f;
+        auto dimensions = [&](const StageBox& b, ImVec2 a, ImVec2 c) {
+            const float bcx = b.x + b.w * 0.5f, bcy = b.y + b.h * 0.5f;
+            const float hy = bcy < ccy - eps_y ? a.y - dp(16) : c.y + dp(16);
+            dimension(dl, ImVec2(a.x, hy), ImVec2(c.x, hy), measure(b.mm_w, b.real_w));
+            const bool left = bcx < ccx - eps_x;
+            const float vx = left ? a.x - dp(14) : c.x + dp(14);
+            dimension(dl, ImVec2(vx, a.y), ImVec2(vx, c.y), measure(b.mm_h, b.real_h), left ? -1 : 1);
+        };
+
+        // Physical monitors: thin outlines with their measures.
+        const StageBox* prim = nullptr;
+        for (const auto& b : boxes) {
+            if (b.glass) continue;
+            if (!prim || b.primary) prim = &b;
+            ImVec2 a, c;
+            screen_rect(b, a, c);
+            dl->AddRectFilled(a, c, u32(palette_.surface), dp(3));
+            dl->AddRect(a, c, u32(palette_.border, 1.6f), dp(3), 0, 1.0f);
+            const float pad = dp(10);
+            if (c.x - a.x > dp(70) && c.y - a.y > dp(40)) {
+                label(dl, ImVec2(a.x + pad, a.y + pad), std::format("MONITOR {}{}", b.number, diagonal(b.mm_w, b.mm_h)),
+                      u32(palette_.muted));
+                if (b.primary && c.y - a.y > dp(64)) {
+                    label(dl, ImVec2(a.x + pad, c.y - pad - dp(11)), "PRINCIPAL", u32(palette_.muted, 0.7f));
+                }
+            } else {
+                dl->AddText(fonts_.din, dp(12), ImVec2(a.x + dp(5), a.y + dp(4)), u32(palette_.muted),
+                            std::to_string(b.number).c_str());
+            }
+            dimensions(b, a, c);
+        }
+
+        // The glass.
+        const StageBox* g = nullptr;
+        for (const auto& b : boxes) {
+            if (b.glass) g = &b;
+        }
+        if (g && prim) {
+            ImVec2 a, c;
+            screen_rect(*g, a, c);
+            ImVec2 pa, pc;
+            screen_rect(*prim, pa, pc);
+            const float gw = c.x - a.x, gh = c.y - a.y;
+
+            ImGui::SetCursorScreenPos(a);
+            ImGui::InvisibleButton("##glass", ImVec2(std::max(1.0f, gw), std::max(1.0f, gh)));
+            const bool hovered = ImGui::IsItemHovered();
+            const bool dragging = can_drag && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, dp(3));
+            if (can_drag && (hovered || dragging)) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+
+            // While dragging, the glass follows the mouse (kept inside the stage) and the slot it
+            // would snap to is drawn dashed; the stage itself re-fits to that arrangement.
+            ImVec2 da = a, dc = c;
+            if (dragging) {
+                const ImVec2 m = ImGui::GetMousePos();
+                const float pcx = (pa.x + pc.x) * 0.5f, pcy = (pa.y + pc.y) * 0.5f;
+                const float dx = (m.x - pcx) / std::max(1.0f, (pc.x - pa.x) * 0.5f);
+                const float dy = (m.y - pcy) / std::max(1.0f, (pc.y - pa.y) * 0.5f);
+                drag_target_ = std::abs(dx) >= std::abs(dy) ? (dx >= 0 ? DisplayPosition::Right : DisplayPosition::Left)
+                                                            : (dy >= 0 ? DisplayPosition::Bottom : DisplayPosition::Top);
+                const float in = dp(14);
+                const float cx = std::clamp(m.x, p0.x + in + gw * 0.5f, std::max(p0.x + in + gw * 0.5f, p1.x - in - gw * 0.5f));
+                const float top_in = dp(30); // keep the stage title visible
+                const float cy = std::clamp(m.y, p0.y + top_in + gh * 0.5f, std::max(p0.y + top_in + gh * 0.5f, p1.y - in - gh * 0.5f));
+                da = ImVec2(cx - gw * 0.5f, cy - gh * 0.5f);
+                dc = ImVec2(cx + gw * 0.5f, cy + gh * 0.5f);
+                dashed_rect(dl, a, c, u32(palette_.accent, 0.85f), dp(5), dp(1.2f));
+            }
+            if (ImGui::IsItemDeactivated() && drag_target_) {
+                const DisplayPosition target = *drag_target_;
+                drag_target_.reset();
+                // Start the settle animation from where the glass was dropped.
+                const ImVec2 m = ImGui::GetMousePos();
+                anim_["glass"] = ImVec4((m.x - gw * 0.5f - ox) / scale + minx, (m.y - gh * 0.5f - oy) / scale + miny, g->w, g->h);
+                if (can_drag && target != s.vdd.position) {
+                    pending_pos_ = target;
+                    pending_until_ = Clock::now() + std::chrono::seconds(6);
+                    const std::wstring dev = s.vdd.device;
+                    static constexpr std::array<const char*, 4> kNames = {"derecha", "izquierda", "arriba", "abajo"};
+                    const char* name = kNames[static_cast<int>(target)];
+                    post_task("Moviendo la tablet", [this, dev, target, name] {
+                        std::string err;
+                        const bool ok = set_display_position(dev, target, err);
+                        sh_.set_notice(ok ? std::format("Tablet movida: {} del monitor principal.", name) : err, !ok);
+                    });
+                }
+            }
+
+            if (glass_live) {
+                draw_glass(dl, da, dc, st.state == LiveStats::State::Streaming, "SIDEGLASS" + diagonal(g->mm_w, g->mm_h));
+                if (!dragging) dimensions(*g, a, c);
+            } else {
+                dashed_rect(dl, a, c, u32(s.vdd.driver_present ? palette_.muted : palette_.warn, 0.9f), dp(5), dp(1.2f));
+                const char* l1 = s.vdd.driver_present ? "TABLET APAGADA" : "SIN MONITOR VIRTUAL";
+                const float l1w = label_w(l1);
+                label(dl, ImVec2((a.x + c.x - l1w) * 0.5f, (a.y + c.y) * 0.5f - dp(6)), l1,
+                      u32(s.vdd.driver_present ? palette_.muted : palette_.warn));
+            }
+        }
+
+        // Bottom line of the stage: which tablet, and a fix-it action when the glass is off.
+        const float by = p1.y - dp(28);
+        const AdbDevice* usb = s.usb();
+        std::string dev_text;
+        ImVec4 dev_col = palette_.muted;
+        if (st.state == LiveStats::State::Streaming) {
+            dev_text = st.udp ? std::format("WI-FI · {}", st.client_ip)
+                              : (usb && !usb->model.empty() ? upper_ascii(usb->model) + " · USB" : std::string("USB"));
+            dev_text += std::format(" · {}×{}", st.width, st.height);
+            dev_col = palette_.ok;
+        } else if (usb) {
+            dev_text = (usb->model.empty() ? std::string("TABLET") : upper_ascii(usb->model)) + " · USB LISTO";
+            dev_col = palette_.text;
+        } else {
+            dev_text = "SIN TABLET · CONECTÁ EL CABLE O ABRÍ LA APP EN WI-FI";
+        }
+        dl->AddCircleFilled(ImVec2(p0.x + dp(30), by + dp(5.5f)), dp(3), u32(dev_col));
+        label(dl, ImVec2(p0.x + dp(40), by), dev_text, u32(dev_col));
+
+        if (!glass_live && s.vdd.driver_present) {
+            const char* bl = "EXTENDER ESCRITORIO";
+            const float bw = label_w(bl) + dp(24);
+            const ImVec2 q0(p1.x - dp(26) - bw, by - dp(8));
+            const ImVec2 q1(p1.x - dp(26), by + dp(19));
+            ImGui::SetCursorScreenPos(q0);
+            ImGui::BeginDisabled(!s.busy.empty());
+            if (ImGui::InvisibleButton("##extend", ImVec2(q1.x - q0.x, q1.y - q0.y))) {
+                post_task("Extendiendo el escritorio", [this] {
+                    std::string err;
+                    const bool ok = extend_displays(err);
+                    sh_.set_notice(ok ? "Escritorio extendido: la tablet ya es un monitor." : err, !ok);
+                });
+            }
+            const bool hv = ImGui::IsItemHovered();
+            ImGui::EndDisabled();
+            dl->AddRectFilled(q0, q1, u32(palette_.accent, hv ? 0.22f : 0.12f), dp(4));
+            dl->AddRect(q0, q1, u32(palette_.accent, 0.8f), dp(4), 0, 1.0f);
+            label(dl, ImVec2(q0.x + dp(12), q0.y + dp(8)), bl, u32(palette_.accent));
+        }
+
+        ImGui::SetCursorScreenPos(p0);
+        ImGui::Dummy(ImVec2(w, h));
+    }
+
+    void sh_preview_wanted() {
+        std::lock_guard lock(sh_.mtx);
+        sh_.preview_wanted = Clock::now();
+    }
+
+    void draw_notice(const Snap& s) {
+        // Always takes one line so the layout does not jump.
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float lh = ImGui::GetTextLineHeight();
+        ImGui::Dummy(ImVec2(0, dp(4)));
+        std::string text;
+        ImVec4 col = palette_.muted;
+        if (!s.busy.empty()) {
+            const int dots = static_cast<int>(ImGui::GetTime() * 3) % 4;
+            text = s.busy + std::string(static_cast<size_t>(dots), '.');
+            col = palette_.accent;
+        } else if (!s.notice.empty() && Clock::now() - s.notice_at < std::chrono::seconds(s.notice_error ? 20 : 8)) {
+            text = s.notice;
+            col = s.notice_error ? palette_.danger : palette_.ok;
+        }
+        if (text.empty()) {
+            ImGui::Dummy(ImVec2(0, lh));
+        } else {
+            auto* dl = ImGui::GetWindowDrawList();
+            const float ty = p.y + dp(4) + ImGui::GetStyle().ItemSpacing.y;
+            dl->AddLine(ImVec2(p.x, ty), ImVec2(p.x, ty + lh), u32(col), dp(2));
+            ImGui::SetCursorScreenPos(ImVec2(p.x + dp(10), p.y + dp(4) + ImGui::GetStyle().ItemSpacing.y));
+            ImGui::PushStyleColor(ImGuiCol_Text, col);
             ImGui::TextWrapped("%s", text.c_str());
             ImGui::PopStyleColor();
         }
     }
 
-    void draw_segmented_tabs() {
-        static constexpr std::array<const char*, 5> kTabs = {
-            "Pantallas", "Dispositivos", "Rendimiento", "Calidad", "Sistema"};
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, palette_.surface);
-        if (ImGui::BeginChild("seg_tabs", ImVec2(0, ImGui::GetFrameHeight() + 10.0f * g_dpi_scale),
-                              ImGuiChildFlags_Borders)) {
-            const float pad = 4.0f * g_dpi_scale;
-            ImGui::SetCursorPos(ImVec2(pad, pad));
-            const float avail = ImGui::GetContentRegionAvail().x - pad;
-            const float gap = ImGui::GetStyle().ItemSpacing.x * 0.5f;
-            const float tab_w = (avail - gap * 4.0f) / 5.0f;
-            for (int i = 0; i < 5; ++i) {
-                if (i > 0) ImGui::SameLine(0, gap);
-                const bool active = (active_tab_ == i);
-                if (colored_button(kTabs[i], active ? palette_.accent_soft : ImVec4(0, 0, 0, 0),
-                                   palette_.surface_hi, palette_.accent_soft, ImVec2(tab_w, 0),
-                                   active ? palette_.accent : palette_.muted)) {
-                    active_tab_ = i;
-                }
+    // --- Telemetry: readouts, host latency bar and fps trace --------------------------------
+    void draw_telemetry(const LiveStats& st) {
+        auto* dl = ImGui::GetWindowDrawList();
+        const bool live = st.state == LiveStats::State::Streaming;
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImVec2 p = ImGui::GetCursorScreenPos();
+
+        struct Readout {
+            const char* lbl;
+            std::string value;
+            const char* unit;
+        };
+        const std::array<Readout, 4> rs = {{
+            {"CUADROS", live ? std::format("{:.0f}", st.fps) : "—", "fps"},
+            {"DATOS", live ? std::format("{:.1f}", st.mbps) : "—", "Mbps"},
+            {"CODIFICACIÓN", live ? std::format("{:.1f}", st.enc_ms) : "—", "ms"},
+            {"CAPTURA A ENVÍO", live ? std::format("{:.1f}", st.latency_ms) : "—", "ms"},
+        }};
+        const float col_w = w / 4.0f;
+        const float vfs = dp(30);
+        for (int i = 0; i < 4; ++i) {
+            const float x = p.x + i * col_w + (i > 0 ? dp(14) : 0.0f);
+            if (i > 0) dl->AddLine(ImVec2(p.x + i * col_w, p.y + dp(2)), ImVec2(p.x + i * col_w, p.y + dp(52)), u32(palette_.border));
+            label(dl, ImVec2(x, p.y), rs[i].lbl, u32(palette_.muted));
+            const ImU32 vc = u32(live ? palette_.text : palette_.muted);
+            dl->AddText(fonts_.din, vfs, ImVec2(x, p.y + dp(16)), vc, rs[i].value.c_str());
+            const float vw = text_w(fonts_.din, vfs, rs[i].value);
+            dl->AddText(fonts_.din, dp(12.5f), ImVec2(x + vw + dp(5), p.y + dp(16) + vfs - dp(17)), u32(palette_.muted),
+                        rs[i].unit);
+        }
+        p.y += dp(66);
+
+        // Latency against the time budget of one frame.
+        const float budget = 1000.0f / static_cast<float>(std::max(30, settings_.fps));
+        const float enc = live ? static_cast<float>(st.enc_ms) : 0.0f;
+        const float rest = live ? std::max(0.0f, static_cast<float>(st.latency_ms) - enc) : 0.0f;
+        label(dl, p, "LATENCIA EN LA PC", u32(palette_.muted));
+        const std::string right = live ? std::format("{:.1f} ms DE {:.1f} ms POR CUADRO", enc + rest, budget)
+                                       : std::format("PRESUPUESTO {:.1f} ms POR CUADRO", budget);
+        label(dl, ImVec2(p.x + w - label_w(right), p.y), right, u32(palette_.muted));
+        const float bar_y = p.y + dp(18), bar_h = dp(6);
+        dl->AddRectFilled(ImVec2(p.x, bar_y), ImVec2(p.x + w, bar_y + bar_h), u32(palette_.surface_hi), dp(1));
+        const float k = w / budget;
+        const float enc_w = std::min(w, enc * k);
+        const float rest_w = std::min(w - enc_w, rest * k);
+        const bool over = enc + rest > budget;
+        if (enc_w > 0) dl->AddRectFilled(ImVec2(p.x, bar_y), ImVec2(p.x + enc_w, bar_y + bar_h), u32(over ? palette_.warn : palette_.accent), dp(1));
+        if (rest_w > 0) dl->AddRectFilled(ImVec2(p.x + enc_w, bar_y), ImVec2(p.x + enc_w + rest_w, bar_y + bar_h), u32(palette_.text, 0.45f));
+        for (int ms = 1; ms < static_cast<int>(budget); ++ms) {
+            const float tx = p.x + ms * k;
+            const float th = (ms % 5 == 0) ? dp(5) : dp(3);
+            dl->AddLine(ImVec2(tx, bar_y + bar_h + dp(2)), ImVec2(tx, bar_y + bar_h + dp(2) + th), u32(palette_.border, 1.4f));
+        }
+        // Legend.
+        const float ly = bar_y + bar_h + dp(12);
+        float lx = p.x;
+        dl->AddRectFilled(ImVec2(lx, ly + dp(4)), ImVec2(lx + dp(8), ly + dp(10)), u32(palette_.accent), dp(1));
+        lx += dp(14);
+        lx += label(dl, ImVec2(lx, ly), live ? std::format("CODIFICACIÓN {:.1f} ms", enc) : std::string("CODIFICACIÓN"), u32(palette_.muted)) + dp(18);
+        dl->AddRectFilled(ImVec2(lx, ly + dp(4)), ImVec2(lx + dp(8), ly + dp(10)), u32(palette_.text, 0.45f), dp(1));
+        lx += dp(14);
+        label(dl, ImVec2(lx, ly), live ? std::format("CAPTURA Y ENVÍO {:.1f} ms", rest) : std::string("CAPTURA Y ENVÍO"), u32(palette_.muted));
+        p.y = ly + dp(26);
+
+        // FPS trace with the target line.
+        const float gh = dp(42);
+        const float top = static_cast<float>(std::max(30, settings_.fps)) * 1.15f;
+        const float target_y = p.y + gh - (settings_.fps / top) * gh;
+        dashed_line(dl, ImVec2(p.x, target_y), ImVec2(p.x + w - dp(34), target_y), u32(palette_.border, 1.5f), dp(3), 1.0f);
+        dl->AddText(fonts_.din, dp(11), ImVec2(p.x + w - dp(28), target_y - dp(7)), u32(palette_.muted),
+                    std::format("{} fps", settings_.fps).c_str());
+        dl->AddLine(ImVec2(p.x, p.y + gh), ImVec2(p.x + w, p.y + gh), u32(palette_.border));
+        if (hist_count_ > 1) {
+            std::array<ImVec2, kHist> pts{};
+            const int count = hist_count_;
+            const float pw = w - dp(34);
+            for (int i = 0; i < count; ++i) {
+                const int idx = (hist_pos_ - count + i + kHist) % kHist;
+                const float v = std::min(fps_hist_[idx], top);
+                pts[i] = ImVec2(p.x + pw * (kHist - count + i) / static_cast<float>(kHist - 1), p.y + gh - (v / top) * gh);
             }
+            dl->AddPolyline(pts.data(), count, u32(palette_.accent), dp(1.5f));
+            dl->AddCircleFilled(pts[count - 1], dp(2.5f), u32(palette_.accent));
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-    }
+        p.y += gh + dp(8);
 
-    void metric(const char* label, const std::string& value, const char* unit) {
-        ImGui::PushStyleColor(ImGuiCol_Text, palette_.muted);
-        ImGui::TextUnformatted(label);
-        ImGui::PopStyleColor();
-        ImGui::PushFont(fonts_.bold, ImGui::GetStyle().FontSizeBase * 1.55f);
-        ImGui::TextUnformatted(value.c_str());
-        ImGui::PopFont();
-        ImGui::SameLine(0, 4);
-        ImGui::PushStyleColor(ImGuiCol_Text, palette_.muted);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ImGui::GetFontSize() * 0.42f);
-        ImGui::TextUnformatted(unit);
-        ImGui::PopStyleColor();
-    }
-
-    void draw_tab_perf(const LiveStats& st) {
-        if (!begin_card("perf")) {
-            end_card();
-            return;
-        }
-        section_title("Rendimiento en vivo");
+        ImGui::SetCursorScreenPos(p);
+        std::string detail;
         if (st.state == LiveStats::State::Stopped) {
-            dim_text("Tocá Iniciar arriba. Por USB la app se abre sola en la tablet; por Wi-Fi abrí Sideglass y elegí esta PC.");
+            detail = "Tocá INICIAR. Por USB la app se abre sola en la tablet; por Wi-Fi abrí Sideglass en la tablet y elegí esta PC.";
         } else if (st.state == LiveStats::State::Waiting) {
-            dim_text("Esperando que la tablet se conecte (USB o Wi-Fi)...");
-            if (!st.display.empty()) dim_text("Pantalla a transmitir: " + st.display);
+            detail = "Esperando que la tablet se conecte por USB o Wi-Fi.";
+            if (!st.display.empty()) detail += " Pantalla a transmitir: " + st.display + ".";
         } else {
-            if (ImGui::BeginTable("metrics", 4, ImGuiTableFlags_SizingStretchSame)) {
-                ImGui::TableNextColumn();
-                metric("Cuadros", std::format("{:.0f}", st.fps), "fps");
-                ImGui::TableNextColumn();
-                metric("Datos", std::format("{:.1f}", st.mbps), "Mbps");
-                ImGui::TableNextColumn();
-                metric("Codificación", std::format("{:.1f}", st.enc_ms), "ms");
-                ImGui::TableNextColumn();
-                metric("Captura->envío", std::format("{:.1f}", st.latency_ms), "ms");
-                ImGui::EndTable();
-            }
-            const float plot_h = ImGui::GetFrameHeight() * 1.8f;
-            std::array<float, kHist> ordered{};
-            for (int i = 0; i < kHist; ++i) ordered[i] = fps_hist_[(hist_pos_ + i) % kHist];
-            ImGui::PlotLines("##fps", ordered.data(), kHist, 0, nullptr, 0.0f,
-                             static_cast<float>(std::max(30, settings_.fps)) * 1.05f, ImVec2(-FLT_MIN, plot_h));
-            std::string detail = std::format("{} · {}x{} · {} · {}", st.client_ip, st.width, st.height,
-                                             st.udp ? "Wi-Fi (UDP)" : "USB/cable (TCP)", st.encoder);
+            detail = std::format("{} · {}×{} · {} · {}", st.client_ip, st.width, st.height,
+                                 st.udp ? "Wi-Fi (UDP)" : "USB (TCP)", st.encoder);
             if (st.udp) {
-                detail += std::format(" · bitrate {:.1f} Mbps · cola de red {} ms", st.target_bps / 1e6,
-                                      st.net_queue_ms);
+                detail += std::format(" · bitrate {:.1f} Mbps · cola de red {} ms", st.target_bps / 1e6, st.net_queue_ms);
             }
-            dim_text(detail);
         }
-        end_card();
+        dim_text(detail);
     }
 
-    void draw_tab_devices(const LiveStats& st) {
-        std::optional<std::filesystem::path> adb_path;
-        std::vector<AdbDevice> devices;
-        std::map<std::string, bool> installed;
-        {
-            std::lock_guard lock(sh_.mtx);
-            adb_path = sh_.adb_path;
-            devices = sh_.devices;
-            installed = sh_.app_installed;
+    // --- Collapsible sections ----------------------------------------------------------------
+    bool section_header(int idx, const char* title, const std::string& summary, const ImVec4& summary_col) {
+        auto* dl = ImGui::GetWindowDrawList();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float h = dp(42);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::PushID(idx);
+        const bool clicked = ImGui::InvisibleButton("##sec", ImVec2(w, h));
+        const bool hov = ImGui::IsItemHovered();
+        ImGui::PopID();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (clicked) open_section_ = (open_section_ == idx) ? -1 : idx;
+        const bool open = open_section_ == idx;
+
+        dl->AddLine(p, ImVec2(p.x + w, p.y), u32(palette_.border));
+        if (hov) dl->AddRectFilled(ImVec2(p.x, p.y + 1), ImVec2(p.x + w, p.y + h), u32(palette_.surface_hi, 0.45f));
+        const float cy = p.y + h * 0.5f;
+        dl->AddText(fonts_.din, dp(11), ImVec2(p.x + dp(2), cy - dp(6)), u32(open ? palette_.accent : palette_.muted),
+                    std::format("{:02}", idx + 1).c_str());
+        tracked(dl, fonts_.din, dp(13.5f), ImVec2(p.x + dp(30), cy - dp(7.5f)), u32(palette_.text), title, dp(2.0f));
+
+        // +/− at the right edge.
+        const float cx = p.x + w - dp(10);
+        const ImU32 cc = u32(open ? palette_.accent : palette_.muted);
+        dl->AddLine(ImVec2(cx - dp(5), cy), ImVec2(cx + dp(5), cy), cc, dp(1.4f));
+        if (!open) dl->AddLine(ImVec2(cx, cy - dp(5)), ImVec2(cx, cy + dp(5)), cc, dp(1.4f));
+
+        const float sw = label_w(summary);
+        label(dl, ImVec2(cx - dp(22) - sw, cy - dp(6)), summary, u32(summary_col));
+        return open;
+    }
+
+    void begin_section_body() {
+        ImGui::Dummy(ImVec2(0, dp(2)));
+        ImGui::Indent(dp(30));
+        ImGui::PushItemWidth(-FLT_MIN);
+    }
+    void end_section_body() {
+        ImGui::PopItemWidth();
+        ImGui::Unindent(dp(30));
+        ImGui::Dummy(ImVec2(0, dp(12)));
+    }
+
+    void draw_sections(const LiveStats& st, const Snap& s) {
+        // 01 PANTALLA
+        std::string sum1;
+        ImVec4 c1 = palette_.muted;
+        if (!s.vdd.driver_present) {
+            sum1 = "SIN MONITOR VIRTUAL";
+            c1 = palette_.warn;
+        } else if (!s.vdd.active) {
+            sum1 = "APAGADO";
+            c1 = palette_.warn;
+        } else {
+            sum1 = std::format("{}×{} · {} HZ", s.vdd.current.width, s.vdd.current.height, s.vdd.current.hz);
         }
-        const AdbDevice* usb = nullptr;
-        const AdbDevice* pending = nullptr;
-        for (const auto& d : devices) {
-            if (!d.usb) continue;
-            if (d.state == "device" && !usb) usb = &d;
-            else if (!pending) pending = &d;
+        if (section_header(0, "PANTALLA", sum1, c1)) {
+            begin_section_body();
+            draw_sec_screen(st, s);
+            end_section_body();
         }
 
-        if (ImGui::BeginTable("dev_cols", 2, ImGuiTableFlags_SizingStretchSame)) {
-            ImGui::TableNextColumn();
-            if (begin_card("dev_usb")) {
-                section_title("USB (Plug & Play)");
-                if (!adb_path) {
-                    status_dot(palette_.muted);
-                    dim_text("No encontré adb. Instalalo o copialo junto al exe en adb\\adb.exe.");
-                } else if (usb) {
-                    status_dot(palette_.ok);
-                    ImGui::Text("%s · %s", usb->model.empty() ? "Tablet" : usb->model.c_str(), usb->serial.c_str());
-                    const bool has_app = installed.contains(usb->serial) && installed[usb->serial];
-                    if (!has_app && installed.contains(usb->serial)) {
-                        ImGui::PushStyleColor(ImGuiCol_Text, palette_.warn);
-                        ImGui::TextWrapped("La app Sideglass no está instalada en la tablet.");
-                        ImGui::PopStyleColor();
-                    }
-                    const bool is_busy = busy();
-                    ImGui::BeginDisabled(is_busy || st.state == LiveStats::State::Stopped || !has_app);
-                    if (colored_button("Abrir app", palette_.accent, palette_.accent_hi, palette_.accent, ImVec2(0, 0),
-                                       palette_.on_accent)) {
-                        const std::string serial = usb->serial;
-                        const auto path = *adb_path;
-                        post_task("Abriendo la app por USB", [this, serial, path] {
-                            Adb adb(path);
-                            std::string err;
-                            const bool ok = adb.reverse(serial, kDefaultStreamPort, err) &&
-                                            adb.launch_app(serial, kDefaultStreamPort, err);
-                            sh_.set_notice(ok ? "App abierta en la tablet." : "No se pudo abrir la app: " + err, !ok);
-                        });
-                    }
-                    ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    ImGui::BeginDisabled(is_busy || !apk_available());
-                    if (ImGui::Button(has_app ? "Actualizar APK" : "Instalar APK")) {
-                        install_apk(usb->serial, *adb_path);
-                    }
-                    ImGui::EndDisabled();
-                    if (!apk_available() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                        ImGui::SetTooltip("Este exe no trae la app embebida y no hay un .apk al lado.");
-                    }
-                    if (ImGui::Checkbox("Abrir sola al conectar USB", &settings_.auto_usb)) settings_changed();
-                } else if (pending && pending->state == "unauthorized") {
-                    status_dot(palette_.warn);
-                    ImGui::TextWrapped("Aceptá \"Permitir depuración USB\" en la pantalla de la tablet.");
-                } else if (pending) {
-                    status_dot(palette_.warn);
-                    ImGui::TextWrapped("Tablet detectada (%s). Reconectá el cable si no avanza.",
-                                       pending->state.c_str());
-                } else {
-                    status_dot(palette_.muted);
-                    dim_text("Conectá la tablet por cable con la Depuración USB activada.");
-                }
-            }
-            end_card();
+        // 02 TABLET
+        const AdbDevice* usb = s.usb();
+        std::string sum2 = "SIN CONECTAR";
+        ImVec4 c2 = palette_.muted;
+        if (st.state == LiveStats::State::Streaming) {
+            sum2 = st.udp ? "WI-FI · EN VIVO" : "USB · EN VIVO";
+            c2 = palette_.ok;
+        } else if (usb) {
+            sum2 = (usb->model.empty() ? std::string("TABLET") : upper_ascii(usb->model)) + " · USB";
+            c2 = palette_.text;
+        } else if (const AdbDevice* pend = s.pending_usb(); pend) {
+            sum2 = pend->state == "unauthorized" ? "AUTORIZÁ LA DEPURACIÓN" : "DETECTANDO";
+            c2 = palette_.warn;
+        }
+        if (section_header(1, "TABLET", sum2, c2)) {
+            begin_section_body();
+            draw_sec_tablet(st, s);
+            end_section_body();
+        }
 
-            ImGui::TableNextColumn();
-            if (begin_card("dev_wifi")) {
-                section_title("Wi-Fi (Red local)");
-                status_dot(st.state != LiveStats::State::Stopped ? palette_.ok : palette_.muted);
-                std::string ips;
-                for (const auto& ip : ips_) ips += (ips.empty() ? "" : ", ") + ip;
-                ImGui::TextUnformatted(ips.empty() ? "Sin IP local" : ips.c_str());
-                dim_text("Puerto TCP :55101 · Descubrimiento UDP :55100.");
-                if (!ips_.empty() && ImGui::Button("Copiar IP")) {
-                    ImGui::SetClipboardText(ips_.front().c_str());
-                    sh_.set_notice("IP copiada: " + ips_.front(), false);
+        // 03 CALIDAD
+        static constexpr std::array<const char*, 3> kEnc = {"AUTO", "AMF", "MEDIA FOUNDATION"};
+        const std::string sum3 = std::format("{} FPS · {} MBPS · {}", settings_.fps, settings_.bitrate_mbps,
+                                             kEnc[std::clamp(settings_.encoder, 0, 2)]);
+        if (section_header(2, "CALIDAD", sum3, palette_.muted)) {
+            begin_section_body();
+            draw_sec_quality(st);
+            end_section_body();
+        }
+
+        // 04 SISTEMA
+        const bool setup = s.needs_setup();
+        if (section_header(3, "SISTEMA", setup ? "FALTA CONFIGURAR" : "LISTO", setup ? palette_.warn : palette_.muted)) {
+            begin_section_body();
+            draw_sec_system(s);
+            end_section_body();
+        }
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + ImGui::GetContentRegionAvail().x, p.y), u32(palette_.border));
+        ImGui::Dummy(ImVec2(0, dp(4)));
+    }
+
+    void draw_sec_screen(const LiveStats& st, const Snap& s) {
+        const auto& vdd = s.vdd;
+        const bool is_busy = !s.busy.empty();
+        if (!vdd.driver_present) {
+            status_line(palette_.warn, "No hay monitor virtual: sin él, la tablet muestra una copia de tu pantalla. Instalalo desde Sistema.");
+        } else if (!vdd.active) {
+            status_line(palette_.warn, "El monitor virtual está instalado pero apagado.");
+            ImGui::BeginDisabled(is_busy);
+            if (primary_button("Extender el escritorio a la tablet")) {
+                post_task("Extendiendo el escritorio", [this] {
+                    std::string err;
+                    const bool ok = extend_displays(err);
+                    sh_.set_notice(ok ? "Escritorio extendido." : err, !ok);
+                });
+            }
+            ImGui::EndDisabled();
+        } else if (!vdd.modes.empty()) {
+            sub_label("RESOLUCIÓN DE LA TABLET");
+            if (mode_sel_ < 0 || mode_sel_ >= static_cast<int>(vdd.modes.size())) {
+                mode_sel_ = 0;
+                for (int i = 0; i < static_cast<int>(vdd.modes.size()); ++i) {
+                    if (vdd.modes[i].width == vdd.current.width && vdd.modes[i].height == vdd.current.height &&
+                        vdd.modes[i].hz == vdd.current.hz) {
+                        mode_sel_ = i;
+                    }
                 }
             }
-            end_card();
-            ImGui::EndTable();
+            auto mode_label = [](const DisplayMode& m) {
+                std::string str = std::format("{} × {} @ {} Hz", m.width, m.height, m.hz);
+                if (m.width == 1728 && m.height == 1080) str += "   recomendada, sin escalado";
+                return str;
+            };
+            const float apply_w = ImGui::CalcTextSize("Aplicar").x + dp(28);
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - apply_w - ImGui::GetStyle().ItemSpacing.x);
+            if (ImGui::BeginCombo("##mode", mode_label(vdd.modes[mode_sel_]).c_str())) {
+                for (int i = 0; i < static_cast<int>(vdd.modes.size()); ++i) {
+                    if (ImGui::Selectable(mode_label(vdd.modes[i]).c_str(), i == mode_sel_)) mode_sel_ = i;
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            const DisplayMode want = vdd.modes[mode_sel_];
+            const bool same = want.width == vdd.current.width && want.height == vdd.current.height &&
+                              want.hz == vdd.current.hz;
+            ImGui::BeginDisabled(is_busy || same);
+            if (ImGui::Button("Aplicar", ImVec2(apply_w, 0))) {
+                const std::wstring dev = vdd.device;
+                const bool restart = st.state == LiveStats::State::Streaming;
+                post_task("Cambiando la resolución", [this, dev, want, restart] {
+                    std::string err;
+                    const bool ok = set_display_mode(dev, want, err);
+                    sh_.set_notice(ok ? std::format("Resolución {}×{} aplicada.", want.width, want.height) : err, !ok);
+                    if (ok && restart) restart_pending_ = true;
+                });
+            }
+            ImGui::EndDisabled();
+            if (!s.has_recommended_mode()) {
+                dim_text("Falta la resolución recomendada 1728×1080: usá «Configurar Windows» en Sistema.");
+            } else if (vdd.current.width > 1920 || vdd.current.height > 1088) {
+                dim_text("La tablet decodifica hasta 1920×1088: esta resolución se escala antes de enviarla.");
+            }
+        }
+
+        ImGui::Dummy(ImVec2(0, dp(4)));
+        sub_label("PANTALLA A CAPTURAR");
+        std::string current = "Automática (monitor virtual)";
+        for (const auto& d : s.displays) {
+            if (d.index == settings_.display) {
+                current = std::format("{}: {}×{}{}", d.index, d.width, d.height, d.is_virtual ? " (virtual)" : "");
+            }
+        }
+        if (ImGui::BeginCombo("##disp", current.c_str())) {
+            if (ImGui::Selectable("Automática (monitor virtual)", settings_.display < 0)) {
+                settings_.display = -1;
+                settings_changed();
+            }
+            for (const auto& d : s.displays) {
+                const std::string l = std::format("{}: {} {}×{}{}{}", d.index, d.device_name, d.width, d.height,
+                                                  d.is_virtual ? " (virtual)" : "", d.is_primary ? " (principal)" : "");
+                if (ImGui::Selectable(l.c_str(), settings_.display == d.index)) {
+                    settings_.display = d.index;
+                    settings_changed();
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+
+    void draw_sec_tablet(const LiveStats& st, const Snap& s) {
+        const AdbDevice* usb = s.usb();
+        const AdbDevice* pending = s.pending_usb();
+        const bool is_busy = !s.busy.empty();
+
+        sub_label("USB");
+        if (!s.adb_path) {
+            status_line(palette_.muted, "No encontré adb. Instalá Android Platform-Tools o copialo junto al exe en adb\\adb.exe.");
+        } else if (usb) {
+            status_line(palette_.ok, std::format("{} · {}", usb->model.empty() ? "Tablet" : usb->model, usb->serial));
+            const auto it = s.installed.find(usb->serial);
+            const bool checked = it != s.installed.end();
+            const bool has_app = checked && it->second;
+            if (checked && !has_app) {
+                status_line(palette_.warn, "La app Sideglass no está instalada en la tablet.", &palette_.warn);
+            }
+            ImGui::BeginDisabled(is_busy || st.state == LiveStats::State::Stopped || !has_app);
+            if (primary_button("Abrir app")) {
+                const std::string serial = usb->serial;
+                const auto path = *s.adb_path;
+                post_task("Abriendo la app por USB", [this, serial, path] {
+                    Adb adb(path);
+                    std::string err;
+                    const bool ok = adb.reverse(serial, kDefaultStreamPort, err) &&
+                                    adb.launch_app(serial, kDefaultStreamPort, err);
+                    sh_.set_notice(ok ? "App abierta en la tablet." : "No se pudo abrir la app: " + err, !ok);
+                });
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(is_busy || !apk_available());
+            if (ImGui::Button(has_app ? "Actualizar app" : "Instalar app")) {
+                install_apk(usb->serial, *s.adb_path);
+            }
+            ImGui::EndDisabled();
+            if (!apk_available() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Este exe no trae la app embebida y no hay un .apk al lado.");
+            }
+        } else if (pending && pending->state == "unauthorized") {
+            status_line(palette_.warn, "Aceptá «Permitir depuración USB» en la pantalla de la tablet.");
+        } else if (pending) {
+            status_line(palette_.warn, std::format("Tablet detectada ({}). Reconectá el cable si no avanza.", pending->state));
+        } else {
+            status_line(palette_.muted, "Conectá la tablet por cable con la Depuración USB activada.");
+        }
+        if (ImGui::Checkbox("Abrir la app sola al conectar el cable", &settings_.auto_usb)) settings_changed();
+
+        ImGui::Dummy(ImVec2(0, dp(6)));
+        sub_label("WI-FI");
+        std::string ips;
+        for (const auto& ip : ips_) ips += (ips.empty() ? "" : "   ") + ip;
+        status_line(st.state != LiveStats::State::Stopped ? palette_.ok : palette_.muted,
+                    ips.empty() ? std::string("Sin IP local") : ips);
+        dim_text("La app encuentra esta PC sola en la misma red. Puertos: 55101 TCP y 55100 UDP.");
+        if (!ips_.empty() && ImGui::Button("Copiar IP")) {
+            ImGui::SetClipboardText(ips_.front().c_str());
+            sh_.set_notice("IP copiada: " + ips_.front(), false);
         }
     }
 
@@ -1231,134 +1973,15 @@ private:
         });
     }
 
-    void draw_tab_screens(const LiveStats& st) {
-        if (!begin_card("screens")) {
-            end_card();
-            return;
-        }
-        section_title("Monitor virtual y resolución");
-        VirtualDisplayStatus vdd;
-        {
-            std::lock_guard lock(sh_.mtx);
-            vdd = sh_.vdd;
-        }
-        const bool is_busy = busy();
-        if (!vdd.driver_present) {
-            status_dot(palette_.warn);
-            ImGui::TextWrapped("No hay monitor virtual: sin él, la tablet muestra una copia de tu pantalla. Instalalo en la pestaña Sistema.");
-        } else if (!vdd.active) {
-            status_dot(palette_.warn);
-            ImGui::TextWrapped("El monitor virtual está instalado pero apagado.");
-            ImGui::BeginDisabled(is_busy);
-            if (colored_button("Extender el escritorio a la tablet", palette_.accent, palette_.accent_hi,
-                               palette_.accent, ImVec2(0, 0), palette_.on_accent)) {
-                post_task("Extendiendo el escritorio", [this] {
-                    std::string err;
-                    const bool ok = extend_displays(err);
-                    sh_.set_notice(ok ? "Escritorio extendido." : err, !ok);
-                });
-            }
-            ImGui::EndDisabled();
-        } else {
-            status_dot(palette_.ok);
-            ImGui::Text("Activo: %ux%u @ %u Hz", vdd.current.width, vdd.current.height, vdd.current.hz);
-            if (!vdd.modes.empty()) {
-                if (mode_sel_ < 0 || mode_sel_ >= static_cast<int>(vdd.modes.size())) {
-                    mode_sel_ = 0;
-                    for (int i = 0; i < static_cast<int>(vdd.modes.size()); ++i) {
-                        if (vdd.modes[i].width == vdd.current.width &&
-                            vdd.modes[i].height == vdd.current.height &&
-                            vdd.modes[i].hz == vdd.current.hz) {
-                            mode_sel_ = i;
-                        }
-                    }
-                }
-                auto mode_label = [](const DisplayMode& m) {
-                    std::string s = std::format("{} x {} @ {} Hz", m.width, m.height, m.hz);
-                    if (m.width == 1728 && m.height == 1080) s += "  (recomendada: sin escalado)";
-                    return s;
-                };
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.65f);
-                if (ImGui::BeginCombo("##mode", mode_label(vdd.modes[mode_sel_]).c_str())) {
-                    for (int i = 0; i < static_cast<int>(vdd.modes.size()); ++i) {
-                        if (ImGui::Selectable(mode_label(vdd.modes[i]).c_str(), i == mode_sel_)) mode_sel_ = i;
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::SameLine();
-                const DisplayMode want = vdd.modes[mode_sel_];
-                const bool same = want.width == vdd.current.width && want.height == vdd.current.height &&
-                                  want.hz == vdd.current.hz;
-                ImGui::BeginDisabled(is_busy || same);
-                if (ImGui::Button("Aplicar")) {
-                    const std::wstring dev = vdd.device;
-                    const bool restart = st.state == LiveStats::State::Streaming;
-                    post_task("Cambiando la resolución", [this, dev, want, restart] {
-                        std::string err;
-                        const bool ok = set_display_mode(dev, want, err);
-                        sh_.set_notice(ok ? std::format("Resolución {}x{} aplicada.", want.width, want.height) : err,
-                                       !ok);
-                        if (ok && restart) restart_pending_ = true;
-                    });
-                }
-                ImGui::EndDisabled();
-                const bool has_1728 = std::any_of(vdd.modes.begin(), vdd.modes.end(), [](const DisplayMode& m) {
-                    return m.width == 1728 && m.height == 1080;
-                });
-                if (!has_1728) {
-                    dim_text("Falta la resolución recomendada 1728x1080: usá \"Configurar Windows\" en Sistema.");
-                } else if (vdd.current.width > 1920 || vdd.current.height > 1088) {
-                    dim_text("La tablet decodifica hasta 1920x1088: esta resolución se escala antes de enviarla.");
-                }
-            }
-        }
-
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Pantalla a capturar");
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.35f);
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        std::string current = "Automática (monitor virtual)";
-        for (const auto& d : displays_) {
-            if (d.index == settings_.display) {
-                current = std::format("{}: {}x{}{}", d.index, d.width, d.height, d.is_virtual ? " (virtual)" : "");
-            }
-        }
-        if (ImGui::BeginCombo("##disp", current.c_str())) {
-            if (ImGui::Selectable("Automática (monitor virtual)", settings_.display < 0)) {
-                settings_.display = -1;
-                settings_changed();
-            }
-            for (const auto& d : displays_) {
-                const std::string l = std::format("{}: {} {}x{}{}{}", d.index, d.device_name, d.width, d.height,
-                                                  d.is_virtual ? " (virtual)" : "",
-                                                  d.is_primary ? " (principal)" : "");
-                if (ImGui::Selectable(l.c_str(), settings_.display == d.index)) {
-                    settings_.display = d.index;
-                    settings_changed();
-                }
-            }
-            ImGui::EndCombo();
-        } else if (ImGui::IsItemClicked()) {
-            refresh_displays();
-        }
-        end_card();
-    }
-
-    void draw_tab_quality(const LiveStats& st) {
-        if (!begin_card("quality")) {
-            end_card();
-            return;
-        }
-        section_title("Calidad de transmisión");
+    void draw_sec_quality(const LiveStats& st) {
         bool changed = false;
-        const float label_w = ImGui::GetContentRegionAvail().x * 0.36f;
-        auto row = [&](const char* label) {
+        const float label_w = ImGui::GetContentRegionAvail().x * 0.34f;
+        auto row = [&](const char* lbl) {
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(label);
-            ImGui::SameLine(label_w);
+            ImGui::PushStyleColor(ImGuiCol_Text, palette_.muted);
+            ImGui::TextUnformatted(lbl);
+            ImGui::PopStyleColor();
+            ImGui::SameLine(label_w + dp(30));
             ImGui::SetNextItemWidth(-FLT_MIN);
         };
         row("Cuadros por segundo");
@@ -1378,120 +2001,119 @@ private:
             dim_text("Los cambios se aplican en la próxima conexión.");
             if (ImGui::Button("Reconectar ahora")) restart_pending_ = true;
         }
-        end_card();
     }
 
-    void draw_tab_system() {
-        VirtualDisplayStatus vdd;
-        std::optional<bool> fw;
-        {
-            std::lock_guard lock(sh_.mtx);
-            vdd = sh_.vdd;
-            fw = sh_.firewall_ok;
+    void draw_sec_system(const Snap& s) {
+        const bool is_busy = !s.busy.empty();
+        sub_label("WINDOWS");
+        status_line(s.vdd.driver_present ? palette_.ok : palette_.warn,
+                    s.vdd.driver_present ? "Monitor virtual instalado." : "Falta el monitor virtual.");
+        if (s.firewall_ok.has_value()) {
+            status_line(*s.firewall_ok ? palette_.ok : palette_.warn,
+                        *s.firewall_ok ? "Firewall: puertos de Sideglass abiertos en red privada."
+                                       : "Firewall: faltan las reglas para Wi-Fi.");
         }
-        const bool is_busy = busy();
-        if (begin_card("sys_opts")) {
-            section_title("Apariencia y Windows");
-            const float label_w = ImGui::GetContentRegionAvail().x * 0.36f;
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("Tema");
-            ImGui::SameLine(label_w);
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            if (ImGui::Combo("##theme", &settings_.theme, "Automático (Windows)\0" "Oscuro\0" "Claro\0")) {
-                palette_ = resolve_palette(settings_.theme);
-                theme_dirty_ = true;
-                settings_changed();
-            }
-            if (ImGui::Checkbox("Iniciar transmisión al abrir Sideglass", &settings_.autostart)) settings_changed();
-            ImGui::Spacing();
-            if (fw.has_value()) {
-                status_dot(*fw ? palette_.ok : palette_.warn);
-                ImGui::TextUnformatted(*fw ? "Firewall: puertos de Sideglass abiertos (red privada)."
-                                           : "Firewall: faltan las reglas para Wi-Fi.");
-            }
-            const bool needs_setup = !vdd.driver_present || (fw.has_value() && !*fw) ||
-                                     std::none_of(vdd.modes.begin(), vdd.modes.end(), [](const DisplayMode& m) {
-                                         return m.width == 1728 && m.height == 1080;
-                                     });
-            ImGui::BeginDisabled(is_busy);
-            const bool clicked = needs_setup
-                ? colored_button("Configurar Windows (administrador)", palette_.accent, palette_.accent_hi,
-                                 palette_.accent, ImVec2(0, 0), palette_.on_accent)
-                : ImGui::Button("Reparar configuración de Windows (administrador)");
-            ImGui::EndDisabled();
-            if (clicked) {
-                post_task("Configurando Windows (aceptá el aviso de administrador)", [this] {
-                    std::error_code ec;
-                    std::filesystem::remove(setup_log_path(), ec);
-                    const int code = run_elevated_setup();
-                    std::ifstream f(setup_log_path());
-                    std::string line;
-                    while (std::getline(f, line)) {
-                        if (!line.empty()) std::cout << "[setup] " << line << "\n";
-                    }
-                    const bool fw_ok = firewall_rules_present();
-                    {
-                        std::lock_guard lock(sh_.mtx);
-                        sh_.firewall_ok = fw_ok;
-                    }
-                    if (code == -1) sh_.set_notice("Configuración cancelada.", true);
-                    else if (code == 0) sh_.set_notice("Windows configurado.", false);
-                    else sh_.set_notice("La configuración terminó con errores (ver Registro).", true);
-                });
-            }
+        if (s.vdd.driver_present) {
+            status_line(s.has_recommended_mode() ? palette_.ok : palette_.warn,
+                        s.has_recommended_mode() ? "Resolución 1728×1080 disponible."
+                                                 : "Falta la resolución 1728×1080.");
         }
-        end_card();
-
-        ImGui::Spacing();
-        if (begin_card("sys_log")) {
-            section_title("Registro");
-            const float h = ImGui::GetTextLineHeightWithSpacing() * 7.5f;
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, palette_.well);
-            if (ImGui::BeginChild("loglines", ImVec2(0, h), ImGuiChildFlags_Borders,
-                                  ImGuiWindowFlags_HorizontalScrollbar)) {
-                for (const auto& l : log_) {
-                    const bool err = l.find(" ! ") != std::string::npos || l.find("ERROR") != std::string::npos;
-                    if (err) ImGui::PushStyleColor(ImGuiCol_Text, palette_.danger);
-                    ImGui::TextUnformatted(l.c_str());
-                    if (err) ImGui::PopStyleColor();
+        ImGui::BeginDisabled(is_busy);
+        const bool clicked = s.needs_setup() ? primary_button("Configurar Windows (administrador)")
+                                             : ImGui::Button("Reparar configuración (administrador)");
+        ImGui::EndDisabled();
+        if (clicked) {
+            post_task("Configurando Windows (aceptá el aviso de administrador)", [this] {
+                std::error_code ec;
+                std::filesystem::remove(setup_log_path(), ec);
+                const int code = run_elevated_setup();
+                std::ifstream f(setup_log_path());
+                std::string line;
+                while (std::getline(f, line)) {
+                    if (!line.empty()) std::cout << "[setup] " << line << "\n";
                 }
-                if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4) ImGui::SetScrollHereY(1.0f);
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleColor();
-            if (ImGui::Button("Abrir carpeta de registros")) {
-                ShellExecuteW(nullptr, L"open", app_data_dir().wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
+                const bool fw_ok = firewall_rules_present();
+                {
+                    std::lock_guard lock(sh_.mtx);
+                    sh_.firewall_ok = fw_ok;
+                }
+                if (code == -1) sh_.set_notice("Configuración cancelada.", true);
+                else if (code == 0) sh_.set_notice("Windows configurado.", false);
+                else sh_.set_notice("La configuración terminó con errores (ver el registro).", true);
+            });
         }
-        end_card();
+
+        ImGui::Dummy(ImVec2(0, dp(6)));
+        sub_label("APARIENCIA");
+        const float label_w = ImGui::GetContentRegionAvail().x * 0.34f;
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, palette_.muted);
+        ImGui::TextUnformatted("Tema");
+        ImGui::PopStyleColor();
+        ImGui::SameLine(label_w + dp(30));
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::Combo("##theme", &settings_.theme, "Automático (Windows)\0" "Oscuro\0" "Claro\0")) {
+            palette_ = resolve_palette(settings_.theme);
+            theme_dirty_ = true;
+            settings_changed();
+        }
+        if (ImGui::Checkbox("Empezar a transmitir al abrir Sideglass", &settings_.autostart)) settings_changed();
+
+        ImGui::Dummy(ImVec2(0, dp(6)));
+        sub_label("REGISTRO");
+        const float h = ImGui::GetTextLineHeightWithSpacing() * 8.0f;
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, palette_.well);
+        ImGui::PushFont(fonts_.mono, 13.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(dp(8), dp(3)));
+        if (ImGui::BeginChild("loglines", ImVec2(0, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
+            for (const auto& l : log_) {
+                const bool err = l.find(" ! ") != std::string::npos || l.find("ERROR") != std::string::npos;
+                ImGui::PushStyleColor(ImGuiCol_Text, err ? palette_.danger : palette_.muted);
+                ImGui::TextUnformatted(l.c_str());
+                ImGui::PopStyleColor();
+            }
+            if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4) ImGui::SetScrollHereY(1.0f);
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
+        ImGui::PopStyleColor();
+        if (ImGui::Button("Abrir carpeta de registros")) {
+            ShellExecuteW(nullptr, L"open", app_data_dir().wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
     }
 
-public:
-    // Deferred restart requested from a worker (resolution change) or a button.
-    void tick() {
-        if (restart_pending_.exchange(false) && server_.running()) restart_server();
-    }
-
-private:
     Shared& sh_;
     HostServer& server_;
     Settings& settings_;
     Fonts fonts_;
     std::vector<std::string> ips_;
-    std::vector<DisplayInfo> displays_;
     std::deque<std::string> log_;
     uint64_t log_seq_ = 0;
     std::array<float, kHist> fps_hist_{};
-    std::array<float, kHist> mbps_hist_{};
     int hist_pos_ = 0;
+    int hist_count_ = 0;
     uint64_t last_sample_ = 0;
     int mode_sel_ = -1;
     bool apk_checked_ = false;
     std::string apk_source_;
-    int active_tab_ = 0;
+    int open_section_ = -1;
+    std::optional<DisplayPosition> drag_target_; // side the glass is being dragged to
+    std::optional<DisplayPosition> pending_pos_; // dropped there, waiting for Windows to apply it
+    Clock::time_point pending_until_{};
+    std::map<std::string, ImVec4> anim_;         // animated stage boxes (desktop x, y, w, h)
+    bool animating_ = false;
+    float layout_aspect_ = 0.3f; // height / width of the drawn arrangement (last frame)
+    MonitorPreview preview_;
+    std::string preview_device_;
+    bool use_gdi_ = false;
     Palette palette_;
     bool theme_dirty_ = false;
     std::atomic<bool> restart_pending_{false};
+    ID3D11Texture2D* preview_tex_ = nullptr;
+    ID3D11ShaderResourceView* preview_srv_ = nullptr;
+    int tex_w_ = 0, tex_h_ = 0;
+    uint64_t preview_seen_ = 0;
 };
 
 } // namespace
@@ -1508,7 +2130,7 @@ int run_gui() {
     }
 
     LogSink::instance().install(false);
-    std::cout << "[gui] TwinScreen " << "0.4.0" << " - datos en " << app_data_dir().string() << "\n";
+    std::cout << "[gui] Sideglass " << "0.4.0" << " - datos en " << app_data_dir().string() << "\n";
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
@@ -1539,8 +2161,8 @@ int run_gui() {
     Settings settings = load_settings();
     const Palette init_pal = resolve_palette(settings.theme);
 
-    const int w = static_cast<int>(680 * g_dpi_scale);
-    const int h = std::min<int>(static_cast<int>(700 * g_dpi_scale), (mi.rcWork.bottom - mi.rcWork.top) - 40);
+    const int w = static_cast<int>(720 * g_dpi_scale);
+    const int h = std::min<int>(static_cast<int>(800 * g_dpi_scale), (mi.rcWork.bottom - mi.rcWork.top) - 40);
     const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
     const int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
 
@@ -1572,6 +2194,7 @@ int run_gui() {
     Panel panel(shared, server, settings, fonts);
     std::jthread watcher([&] { watcher_loop(shared); });
     std::jthread tasks([&] { task_loop(shared); });
+    std::jthread preview([&] { preview_loop(shared); });
     struct SharedQuitGuard {
         Shared& sh;
         ~SharedQuitGuard() {
@@ -1588,7 +2211,9 @@ int run_gui() {
     bool done = false;
     while (!done) {
         // Redraw on input, otherwise ~8 times per second for the live numbers (cheap on the GPU).
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, IsIconic(hwnd) ? 500 : 120, QS_ALLINPUT);
+        // (~60 fps while the live picture runs or the stage animates).
+        MsgWaitForMultipleObjects(0, nullptr, FALSE,
+                                  IsIconic(hwnd) ? 500 : (panel.wants_fast_redraw() ? 15 : 120), QS_ALLINPUT);
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
@@ -1597,7 +2222,10 @@ int run_gui() {
         }
         if (done) break;
         panel.tick();
-        if (IsIconic(hwnd)) continue;
+        if (IsIconic(hwnd)) {
+            panel.pause_preview();
+            continue;
+        }
         if (g_resize_w && g_resize_h) {
             g_gfx.resize(g_resize_w, g_resize_h);
             g_resize_w = g_resize_h = 0;
@@ -1632,8 +2260,10 @@ int run_gui() {
     }
     shared.cv.notify_all();
     watcher.join();
+    preview.join();
     tasks.join(); // a running install/setup finishes first (bounded by its own timeout)
 
+    panel.release_gpu();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

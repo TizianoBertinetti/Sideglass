@@ -26,8 +26,9 @@ enum class PacketType : uint8_t {
     RequestKeyFrame = 0x05, // Client -> Host (0 bytes)
     Feedback        = 0x07, // Client -> Host (10 bytes: queue_delay_ms u16, lost_frames u16,
                             //  recv_kbps u32, rendered_frames u16) every ~250 ms on UDP sessions
-    ClientHello     = 0x06, // Client -> Host (4 or 12 bytes: udp_port u16, flags u16,
-                            //  [max_width u16, max_height u16, max_blocks_per_frame u32])
+    ClientHello     = 0x06, // Client -> Host (4, 12 or 16 bytes: udp_port u16, flags u16,
+                            //  [max_width u16, max_height u16, max_blocks_per_frame u32],
+                            //  [screen_w_mm u16, screen_h_mm u16])
 };
 
 inline constexpr uint8_t kFrameFlagKeyFrame = 0x01;
@@ -68,6 +69,9 @@ struct ClientHello {
     uint16_t max_width = 0;
     uint16_t max_height = 0;
     uint32_t max_blocks_per_frame = 0; // 16x16 macroblocks
+    // Physical size of the tablet screen in its current orientation (0 = unknown).
+    uint16_t screen_w_mm = 0;
+    uint16_t screen_h_mm = 0;
 };
 
 inline void write_be16(uint8_t* dst, uint16_t v) noexcept {
@@ -169,6 +173,10 @@ inline std::array<uint8_t, kUdpHeaderSize> encode_udp_header(
         hello.max_width = read_be16(payload.data() + 4);
         hello.max_height = read_be16(payload.data() + 6);
         hello.max_blocks_per_frame = read_be32(payload.data() + 8);
+    }
+    if (payload.size() >= 16) {
+        hello.screen_w_mm = read_be16(payload.data() + 12);
+        hello.screen_h_mm = read_be16(payload.data() + 14);
     }
     return hello;
 }

@@ -21,6 +21,8 @@ struct DisplayInfo {
     bool is_virtual = false;
     bool is_hdr = false;           // Windows HDR / advanced colour active on this output
     uint32_t bits_per_color = 8;
+    uint16_t width_mm = 0;         // physical size from the monitor's EDID (0 = unknown / virtual)
+    uint16_t height_mm = 0;
 };
 
 // Enumerates active Windows displays in DXGI order (matching FFmpeg ddagrab output_idx).

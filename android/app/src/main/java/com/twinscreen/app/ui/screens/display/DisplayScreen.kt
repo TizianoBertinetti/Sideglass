@@ -1,8 +1,11 @@
 package com.twinscreen.app.ui.screens.display
 
+import android.content.Context
+import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -13,16 +16,19 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -45,14 +52,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.twinscreen.app.data.stream.TwinScreenStreamClient
 import com.twinscreen.app.domain.model.HostEndpoint
 import com.twinscreen.app.domain.model.StreamStats
+import com.twinscreen.app.ui.theme.SgOverlay
+import com.twinscreen.app.ui.theme.SgType
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicReference
 
 @Composable
 fun DisplayScreen(
@@ -68,7 +79,8 @@ fun DisplayScreen(
     var reconnectingAttempt by remember { mutableStateOf<Int?>(null) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
 
-    val streamClient = remember { TwinScreenStreamClient() }
+    val context = LocalContext.current
+    val streamClient = remember { TwinScreenStreamClient(physicalScreenMm(context)) }
     val actionChannel = remember { Channel<Triple<Int, Int, Int>>(Channel.UNLIMITED) }
     val pendingMove = remember { AtomicReference<Pair<Int, Int>?>(null) }
     val wakeupChannel = remember { Channel<Unit>(Channel.CONFLATED) }
@@ -322,29 +334,22 @@ fun DisplayScreen(
             )
         }
 
-        // Discreet translucent edge handle on the left border (does not cover desktop corners)
+        // Thin edge handle on the left border (does not cover desktop corners).
         Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .width(14.dp)
-                .height(64.dp)
-                .background(
-                    color = Color(0x55141518),
-                    shape = RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp),
-                )
-                .border(
-                    width = 1.dp,
-                    color = Color(0x55FFFFFF),
-                    shape = RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp),
-                )
+                .height(72.dp)
+                .background(SgOverlay.panel, RoundedCornerShape(topEnd = 6.dp, bottomEnd = 6.dp))
+                .border(1.dp, SgOverlay.border, RoundedCornerShape(topEnd = 6.dp, bottomEnd = 6.dp))
                 .clickable { showOverlay = !showOverlay },
             contentAlignment = Alignment.Center,
         ) {
             Box(
                 modifier = Modifier
                     .width(2.dp)
-                    .height(22.dp)
-                    .background(Color(0xCCFFFFFF), RoundedCornerShape(2.dp)),
+                    .height(28.dp)
+                    .background(if (showOverlay) SgOverlay.accent else SgOverlay.muted),
             )
         }
 
@@ -355,26 +360,26 @@ fun DisplayScreen(
                 .padding(bottom = 24.dp),
         ) {
             Text(
-                text = "Tocá la pestaña del borde o usá 2 dedos para abrir opciones",
-                color = Color(0xFFF7F8F8),
-                style = MaterialTheme.typography.bodySmall,
+                text = "TOCÁ LA PESTAÑA DEL BORDE O USÁ 2 DEDOS PARA ABRIR EL PANEL",
+                color = SgOverlay.text,
+                style = SgType.label,
                 modifier = Modifier
-                    .background(Color(0xCC141518), RoundedCornerShape(10.dp))
-                    .border(1.dp, Color(0xFF23262D), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .background(SgOverlay.panel, RoundedCornerShape(6.dp))
+                    .border(1.dp, SgOverlay.border, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
             )
         }
 
         if (reconnectingAttempt != null) {
             Text(
-                text = "Reconectando (${reconnectingAttempt}/3)...",
-                color = Color(0xFFF7F8F8),
-                style = MaterialTheme.typography.bodyMedium,
+                text = "RECONECTANDO · ${reconnectingAttempt}/3",
+                color = SgOverlay.warn,
+                style = SgType.title,
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .background(Color(0xDC141518), RoundedCornerShape(12.dp))
-                    .border(1.dp, Color(0xFF23262D), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .background(SgOverlay.panel, RoundedCornerShape(8.dp))
+                    .border(1.dp, SgOverlay.border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 22.dp, vertical = 14.dp),
             )
         }
 
@@ -386,59 +391,89 @@ fun DisplayScreen(
         ) {
             Column(
                 modifier = Modifier
-                    .background(Color(0xEB141518), RoundedCornerShape(14.dp))
-                    .border(1.dp, Color(0xFF23262D), RoundedCornerShape(14.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .width(IntrinsicSize.Max)
+                    .background(SgOverlay.panel, RoundedCornerShape(8.dp))
+                    .border(1.dp, SgOverlay.border, RoundedCornerShape(8.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                val mbpsText = String.format(Locale.US, "%.1f", stats.kbps / 1000.0)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = host.hostname,
-                        color = Color(0xFFF7F8F8),
-                        style = MaterialTheme.typography.titleSmall,
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(if (stats.currentFps > 0) SgOverlay.ok else SgOverlay.warn, CircleShape),
                     )
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "${stats.currentFps} fps · $mbpsText Mbps · ${String.format(Locale.US, "%.1f", stats.decodeMs)} ms",
-                        color = Color(0xFF4ADE80),
-                        style = MaterialTheme.typography.bodySmall,
+                        text = if (stats.currentFps > 0) "EN VIVO · ${host.hostname.uppercase(Locale.ROOT)}" else "CONECTANDO",
+                        color = if (stats.currentFps > 0) SgOverlay.ok else SgOverlay.warn,
+                        style = SgType.label,
                     )
                 }
-                Text(
-                    text = "${stats.transport} · ${stats.width}×${stats.height}" +
-                        if (stats.transport == "UDP") " · red +${stats.netQueueMs} ms" else "",
-                    color = Color(0xFF8A8F98),
-                    style = MaterialTheme.typography.bodySmall,
+                Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                    Readout("CUADROS", "${stats.currentFps}", "fps")
+                    Readout("DATOS", String.format(Locale.US, "%.1f", stats.kbps / 1000.0), "Mbps")
+                    Readout("DECODIFICACIÓN", String.format(Locale.US, "%.1f", stats.decodeMs), "ms")
+                    if (stats.transport == "UDP") Readout("RED", "+${stats.netQueueMs}", "ms")
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(SgOverlay.border),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${if (stats.transport == "UDP") "Wi-Fi" else "USB"} · ${stats.width}×${stats.height}" +
+                        if (stats.codec.isNotEmpty()) " · ${stats.codec}" else "",
+                    color = SgOverlay.muted,
+                    style = SgType.mono,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = { touchEnabled = !touchEnabled },
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (touchEnabled) Color(0xFF60A5FA) else Color(0xFF23262D),
-                        ),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, if (touchEnabled) SgOverlay.accent else SgOverlay.border),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = if (touchEnabled) Color(0xFF60A5FA) else Color(0xFF8A8F98),
+                            contentColor = if (touchEnabled) SgOverlay.accent else SgOverlay.muted,
                         ),
                     ) {
-                        Text(if (touchEnabled) "Táctil: ON" else "Táctil: OFF")
+                        Text(if (touchEnabled) "TÁCTIL ACTIVADO" else "TÁCTIL APAGADO", style = SgType.label)
                     }
-                    Button(
+                    OutlinedButton(
                         onClick = { onDisconnect(null) },
-                        shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFDC2626),
-                            contentColor = Color.White,
-                        ),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, SgOverlay.danger),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = SgOverlay.danger),
                     ) {
-                        Text("Desconectar")
+                        Text("DESCONECTAR", style = SgType.label)
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun Readout(label: String, value: String, unit: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = SgOverlay.muted, style = SgType.label)
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(value, color = SgOverlay.text, style = SgType.readout)
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(unit, color = SgOverlay.muted, style = SgType.label, modifier = Modifier.padding(bottom = 6.dp))
+        }
+    }
+}
+
+/** Physical screen size in mm (current orientation) from the panel's real pixels and dpi. */
+@Suppress("DEPRECATION")
+private fun physicalScreenMm(context: Context): Pair<Int, Int> {
+    val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return 0 to 0
+    val dm = DisplayMetrics()
+    wm.defaultDisplay.getRealMetrics(dm)
+    if (dm.xdpi <= 0f || dm.ydpi <= 0f) return 0 to 0
+    val w = dm.widthPixels / dm.xdpi * 25.4f
+    val h = dm.heightPixels / dm.ydpi * 25.4f
+    val diagonalInches = hypot(w, h) / 25.4f
+    return if (diagonalInches in 4f..40f) w.roundToInt() to h.roundToInt() else 0 to 0
 }

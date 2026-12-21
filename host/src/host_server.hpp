@@ -34,6 +34,8 @@ struct LiveStats {
     bool udp = false;
     uint16_t width = 0;
     uint16_t height = 0;
+    uint16_t screen_w_mm = 0; // tablet screen size reported in the hello (0 = unknown)
+    uint16_t screen_h_mm = 0;
     std::string encoder;
     std::string display;
     double fps = 0;

@@ -652,8 +652,9 @@ void serve_client(
             hello = twinscreen::decode_client_hello(hpayload);
         }
     }
-    std::cout << std::format("[host] ClientHello: udp_port={} decoder max {}x{} ({} MB/frame)\n",
-                             hello.udp_port, hello.max_width, hello.max_height, hello.max_blocks_per_frame);
+    std::cout << std::format("[host] ClientHello: udp_port={} decoder max {}x{} ({} MB/frame) screen {}x{} mm\n",
+                             hello.udp_port, hello.max_width, hello.max_height, hello.max_blocks_per_frame,
+                             hello.screen_w_mm, hello.screen_h_mm);
 
     // 2. Video transport: UDP for Wi-Fi clients that asked for it, TCP for USB (adb reverse).
     bool use_udp = false;
@@ -701,6 +702,8 @@ void serve_client(
             ls.udp = use_udp;
             ls.width = pipeline.width;
             ls.height = pipeline.height;
+            ls.screen_w_mm = hello.screen_w_mm;
+            ls.screen_h_mm = hello.screen_h_mm;
             ls.encoder = enc_name;
             ls.display = std::format("{} {}x{}", display.device_name, display.width, display.height);
             ls.target_bps = start_bitrate;

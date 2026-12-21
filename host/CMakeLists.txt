@@ -30,6 +30,7 @@ set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
 add_executable(TwinScreen WIN32
     src/main.cpp
     src/gui.cpp
+    src/preview_capture.cpp
     src/host_server.cpp
     src/log_sink.cpp
     src/process_util.cpp
@@ -89,6 +90,7 @@ target_link_libraries(TwinScreen PRIVATE
     setupapi
     dwmapi
     shell32
+    windowsapp # Windows.Graphics.Capture (window preview)
 )
 
 target_compile_options(TwinScreen PRIVATE

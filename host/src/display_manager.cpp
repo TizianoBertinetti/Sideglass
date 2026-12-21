@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <setupapi.h>
 
 #include <algorithm>
 #include <cctype>
@@ -42,6 +43,51 @@ bool looks_virtual(std::string_view adapter, std::string_view monitor) {
     };
     return has(a, "virtual") || has(a, "vdd") || has(a, "idd") || has(a, "mtt") ||
            has(m, "virtual") || has(m, "vdd") || has(m, "idd") || has(m, "mtt");
+}
+
+} // namespace
+
+namespace {
+
+// Physical image size (mm) from the EDID that Windows keeps for a monitor device interface
+// (\\?\DISPLAY#...#{e6f07b5f-...}). Returns false if it is not available.
+bool read_edid_size_mm(const std::wstring& interface_path, uint16_t& w_mm, uint16_t& h_mm) {
+    static const GUID kMonitorInterface = {0xE6F07B5F, 0xEE97, 0x4A90, {0xB0, 0x76, 0x33, 0xF5, 0x7B, 0xF4, 0xEA, 0xA7}};
+    HDEVINFO set = SetupDiGetClassDevsW(&kMonitorInterface, nullptr, nullptr, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) return false;
+    bool ok = false;
+    SP_DEVICE_INTERFACE_DATA ifd{};
+    ifd.cbSize = sizeof(ifd);
+    if (SetupDiOpenDeviceInterfaceW(set, interface_path.c_str(), 0, &ifd)) {
+        SP_DEVINFO_DATA dev{};
+        dev.cbSize = sizeof(dev);
+        DWORD needed = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &ifd, nullptr, 0, &needed, &dev); // fills dev only
+        if (dev.DevInst != 0) {
+            HKEY key = SetupDiOpenDevRegKey(set, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+            if (key != INVALID_HANDLE_VALUE) {
+                BYTE edid[256]{};
+                DWORD size = sizeof(edid);
+                if (RegQueryValueExW(key, L"EDID", nullptr, nullptr, edid, &size) == ERROR_SUCCESS && size >= 128) {
+                    // Detailed timing descriptor 1: image size in mm (12 bits each).
+                    uint16_t w = static_cast<uint16_t>(edid[66] | ((edid[68] & 0xF0) << 4));
+                    uint16_t h = static_cast<uint16_t>(edid[67] | ((edid[68] & 0x0F) << 8));
+                    if (w < 100 || h < 60) { // no timing size: fall back to the basic size in cm
+                        w = static_cast<uint16_t>(edid[21] * 10);
+                        h = static_cast<uint16_t>(edid[22] * 10);
+                    }
+                    if (w >= 100 && h >= 60 && w <= 3000 && h <= 2000) {
+                        w_mm = w;
+                        h_mm = h;
+                        ok = true;
+                    }
+                }
+                RegCloseKey(key);
+            }
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return ok;
 }
 
 } // namespace
@@ -120,6 +166,13 @@ std::vector<DisplayInfo> enumerate_displays() {
             info.is_virtual = looks_virtual(info.adapter_name, info.monitor_name) ||
                               id_lower.find("mtt1337") != std::string::npos ||
                               id_lower.find("vdd") != std::string::npos;
+            if (!info.is_virtual) {
+                DISPLAY_DEVICEW di{};
+                di.cb = sizeof(di);
+                if (EnumDisplayDevicesW(out_desc.DeviceName, 0, &di, EDD_GET_DEVICE_INTERFACE_NAME)) {
+                    read_edid_size_mm(di.DeviceID, info.width_mm, info.height_mm);
+                }
+            }
             result.push_back(std::move(info));
         }
     }

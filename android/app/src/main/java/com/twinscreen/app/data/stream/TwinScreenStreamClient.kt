@@ -30,7 +30,11 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-class TwinScreenStreamClient {
+/**
+ * @param screenSizeMm physical size of this screen (width, height in mm, current orientation),
+ *   sent in the hello so the PC can draw the tablet to scale next to its monitors. 0 = unknown.
+ */
+class TwinScreenStreamClient(private val screenSizeMm: Pair<Int, Int> = 0 to 0) {
     companion object {
         private const val MAGIC = 0x54574E53 // "TWNS"
         private const val TYPE_CONFIG = 0x01
@@ -195,21 +199,23 @@ class TwinScreenStreamClient {
         }
         val finalFlags = flags or if (hevcSupported) CLIENT_FLAG_HEVC else 0
         Log.i("TwinScreen", "Decoder limits (hevc=$hevcSupported): $limits flags=$finalFlags")
-        val buf = ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN).apply {
+        val buf = ByteBuffer.allocate(28).order(ByteOrder.BIG_ENDIAN).apply {
             putInt(MAGIC)
             put(TYPE_CLIENT_HELLO.toByte())
             put(0)
             put(0)
             put(0)
-            putInt(12)
+            putInt(16)
             putShort(udpPort.toShort())
             putShort(finalFlags.toShort())
             putShort(limits.maxWidth.coerceIn(0, 65535).toShort())
             putShort(limits.maxHeight.coerceIn(0, 65535).toShort())
             putInt(limits.maxBlocksPerFrame)
+            putShort(screenSizeMm.first.coerceIn(0, 65535).toShort())
+            putShort(screenSizeMm.second.coerceIn(0, 65535).toShort())
         }
         synchronized(sendLock) {
-            out.write(buf.array(), 0, 24)
+            out.write(buf.array(), 0, 28)
             out.flush()
         }
     }

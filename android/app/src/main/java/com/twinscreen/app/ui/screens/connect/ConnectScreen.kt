@@ -1,13 +1,23 @@
 package com.twinscreen.app.ui.screens.connect
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,15 +26,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,11 +46,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.twinscreen.app.domain.model.HostEndpoint
+import com.twinscreen.app.ui.theme.LocalSideglassColors
+import com.twinscreen.app.ui.theme.SgType
+import java.util.Locale
 
 @Composable
 fun ConnectScreen(
@@ -52,8 +67,6 @@ fun ConnectScreen(
     onConnectManual: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var showManualMobile by rememberSaveable { mutableStateOf(false) }
-
     Surface(
         modifier = modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background,
@@ -68,32 +81,40 @@ fun ConnectScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(28.dp),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                        .padding(horizontal = 36.dp, vertical = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(36.dp),
                 ) {
                     Column(
                         modifier = Modifier
                             .weight(1.2f)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                            .fillMaxHeight(),
+                        verticalArrangement = Arrangement.spacedBy(20.dp),
                     ) {
                         BrandHeader()
-                        UsbPrimaryButton(onConnectHost = onConnectHost)
-                        DiscoveredHostsSection(
-                            hosts = state.discoveredHosts,
-                            onConnectHost = onConnectHost,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Viewfinder(
+                                found = state.discoveredHosts.size,
+                                modifier = Modifier.aspectRatio(1.6f, matchHeightConstraintsFirst = true),
+                            )
+                        }
                     }
                     Column(
                         modifier = Modifier
-                            .weight(0.85f)
+                            .weight(1f)
+                            .fillMaxHeight()
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        ManualConnectionCard(
+                        ConnectionList(
                             state = state,
                             onManualIpChanged = onManualIpChanged,
                             onManualPortChanged = onManualPortChanged,
+                            onConnectHost = onConnectHost,
                             onConnectManual = onConnectManual,
                         )
                     }
@@ -104,30 +125,22 @@ fun ConnectScreen(
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
                         .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
                     BrandHeader()
-                    UsbPrimaryButton(onConnectHost = onConnectHost)
-                    DiscoveredHostsSection(
-                        hosts = state.discoveredHosts,
-                        onConnectHost = onConnectHost,
+                    Viewfinder(
+                        found = state.discoveredHosts.size,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1.45f),
                     )
-                    OutlinedButton(
-                        onClick = { showManualMobile = !showManualMobile },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(if (showManualMobile) "Ocultar conexión manual" else "Conexión manual (IP / Puerto)")
-                    }
-                    AnimatedVisibility(visible = showManualMobile || state.errorMessage != null) {
-                        ManualConnectionCard(
-                            state = state,
-                            onManualIpChanged = onManualIpChanged,
-                            onManualPortChanged = onManualPortChanged,
-                            onConnectManual = onConnectManual,
-                        )
-                    }
+                    ConnectionList(
+                        state = state,
+                        onManualIpChanged = onManualIpChanged,
+                        onManualPortChanged = onManualPortChanged,
+                        onConnectHost = onConnectHost,
+                        onConnectManual = onConnectManual,
+                    )
                 }
             }
         }
@@ -138,19 +151,18 @@ fun ConnectScreen(
 private fun BrandHeader() {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        SideglassLogoMark(modifier = Modifier.size(34.dp))
+        SideglassLogoMark(modifier = Modifier.size(30.dp))
         Column {
             Text(
-                text = "Sideglass",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
+                text = "SIDEGLASS",
+                style = SgType.wordmark,
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-                text = "Segundo monitor por USB o Wi-Fi",
-                style = MaterialTheme.typography.bodySmall,
+                text = "SEGUNDO MONITOR · USB O WI-FI",
+                style = SgType.label,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -166,7 +178,7 @@ private fun SideglassLogoMark(modifier: Modifier = Modifier) {
         val w = size.width
         val h = size.height
         val stroke = (w * 0.08f).coerceAtLeast(2f)
-        val radius = CornerRadius(w * 0.10f, w * 0.10f)
+        val radius = CornerRadius(w * 0.08f, w * 0.08f)
         drawRoundRect(
             color = muted,
             topLeft = Offset(w * 0.06f, h * 0.24f),
@@ -191,166 +203,340 @@ private fun SideglassLogoMark(modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * The tablet as an optical viewfinder: corner brackets, ruler ticks and a scan line that sweeps
+ * while no PC has been found yet. The bottom right shows this screen's real resolution.
+ */
 @Composable
-private fun UsbPrimaryButton(onConnectHost: (HostEndpoint) -> Unit) {
-    Button(
-        onClick = {
-            onConnectHost(
-                HostEndpoint(
-                    hostname = "USB (PC Local)",
-                    ip = "127.0.0.1",
-                    port = 55101,
-                ),
+private fun Viewfinder(found: Int, modifier: Modifier = Modifier) {
+    val accent = MaterialTheme.colorScheme.primary
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val border = MaterialTheme.colorScheme.outline
+    val extra = LocalSideglassColors.current
+    val searching = found == 0
+
+    val transition = rememberInfiniteTransition(label = "scan")
+    val scan by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Reverse),
+        label = "scanY",
+    )
+    val metrics = LocalContext.current.resources.displayMetrics
+    val screenW = maxOf(metrics.widthPixels, metrics.heightPixels)
+    val screenH = minOf(metrics.widthPixels, metrics.heightPixels)
+
+    Box(modifier = modifier) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val inset = 12.dp.toPx()
+            val left = inset
+            val top = inset
+            val right = size.width - inset
+            val bottom = size.height - inset
+            drawRect(extra.well, topLeft = Offset(left, top), size = Size(right - left, bottom - top))
+            drawRect(
+                border,
+                topLeft = Offset(left, top),
+                size = Size(right - left, bottom - top),
+                style = Stroke(width = 1.dp.toPx()),
             )
-        },
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(48.dp),
-    ) {
-        Text("Conectar por USB (127.0.0.1)", fontWeight = FontWeight.SemiBold)
-    }
-}
 
-@Composable
-private fun DiscoveredHostsSection(
-    hosts: List<HostEndpoint>,
-    onConnectHost: (HostEndpoint) -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            text = "PCs detectadas en Wi-Fi",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
-        if (hosts.isEmpty()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "Buscando Sideglass en la red (UDP :55100)...",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = "Abrí Sideglass en tu PC conectada a la misma red Wi-Fi.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+            // Ruler ticks along the top and left edges.
+            val step = 16.dp.toPx()
+            var i = 1
+            var x = left + step
+            while (x < right - step * 0.5f) {
+                val len = if (i % 5 == 0) 8.dp.toPx() else 4.dp.toPx()
+                drawLine(border, Offset(x, top), Offset(x, top + len), strokeWidth = 1.dp.toPx())
+                x += step
+                i++
             }
-        } else {
-            hosts.forEach { host ->
-                HostCard(host = host, onConnect = { onConnectHost(host) })
+            i = 1
+            var y = top + step
+            while (y < bottom - step * 0.5f) {
+                val len = if (i % 5 == 0) 8.dp.toPx() else 4.dp.toPx()
+                drawLine(border, Offset(left, y), Offset(left + len, y), strokeWidth = 1.dp.toPx())
+                y += step
+                i++
             }
+
+            // Centre crosshair.
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val ch = 9.dp.toPx()
+            drawLine(muted.copy(alpha = 0.5f), Offset(cx - ch, cy), Offset(cx + ch, cy), strokeWidth = 1.dp.toPx())
+            drawLine(muted.copy(alpha = 0.5f), Offset(cx, cy - ch), Offset(cx, cy + ch), strokeWidth = 1.dp.toPx())
+
+            // Scan line with a fading trail.
+            if (searching) {
+                val sy = top + (bottom - top) * scan
+                val trail = 56.dp.toPx()
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, accent.copy(alpha = 0.10f)),
+                        startY = sy - trail,
+                        endY = sy,
+                    ),
+                    topLeft = Offset(left + 1, (sy - trail).coerceAtLeast(top)),
+                    size = Size(right - left - 2, (sy - (sy - trail).coerceAtLeast(top)).coerceAtLeast(0f)),
+                )
+                drawLine(accent.copy(alpha = 0.75f), Offset(left, sy), Offset(right, sy), strokeWidth = 1.5.dp.toPx())
+            }
+
+            // Viewfinder corner brackets just outside the frame.
+            val off = 6.dp.toPx()
+            val len = 30.dp.toPx()
+            val th = 2.5.dp.toPx()
+            val l = left - off
+            val t = top - off
+            val r = right + off
+            val b = bottom + off
+            val bracket = if (searching) accent else extra.ok
+            drawLine(bracket, Offset(l, t), Offset(l + len, t), strokeWidth = th)
+            drawLine(bracket, Offset(l, t), Offset(l, t + len), strokeWidth = th)
+            drawLine(bracket, Offset(r, t), Offset(r - len, t), strokeWidth = th)
+            drawLine(bracket, Offset(r, t), Offset(r, t + len), strokeWidth = th)
+            drawLine(bracket, Offset(l, b), Offset(l + len, b), strokeWidth = th)
+            drawLine(bracket, Offset(l, b), Offset(l, b - len), strokeWidth = th)
+            drawLine(bracket, Offset(r, b), Offset(r - len, b), strokeWidth = th)
+            drawLine(bracket, Offset(r, b), Offset(r, b - len), strokeWidth = th)
         }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 40.dp)
+                .padding(top = 64.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = when {
+                    searching -> "BUSCANDO TU PC"
+                    found == 1 -> "1 PC ENCONTRADA"
+                    else -> "$found PCS ENCONTRADAS"
+                },
+                style = SgType.title,
+                color = if (searching) accent else extra.ok,
+            )
+            Text(
+                text = if (searching) {
+                    "Abrí Sideglass en Windows. Por cable USB la conexión es automática."
+                } else {
+                    "Elegila en la lista para usar esta pantalla como monitor."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = muted,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        Text(
+            text = if (searching) "WI-FI · UDP 55100" else "WI-FI · LISTO",
+            style = SgType.label,
+            color = muted,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 28.dp, bottom = 24.dp),
+        )
+        Text(
+            text = "$screenW × $screenH",
+            style = SgType.mono,
+            color = muted,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 28.dp, bottom = 24.dp),
+        )
     }
 }
 
 @Composable
-private fun ManualConnectionCard(
+private fun ConnectionList(
     state: ConnectUiState,
     onManualIpChanged: (String) -> Unit,
     onManualPortChanged: (String) -> Unit,
+    onConnectHost: (HostEndpoint) -> Unit,
     onConnectManual: () -> Unit,
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+    var manualOpen by rememberSaveable { mutableStateOf(false) }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = "CONEXIONES",
+            style = SgType.label,
+            color = muted,
+            modifier = Modifier.padding(bottom = 10.dp),
+        )
+        HairLine()
+        ConnectionRow(
+            index = 1,
+            title = "USB",
+            detail = "127.0.0.1:55101 · por cable",
+            onClick = {
+                onConnectHost(HostEndpoint(hostname = "USB (PC Local)", ip = "127.0.0.1", port = 55101))
+            },
+        )
+        state.discoveredHosts.forEachIndexed { i, host ->
+            ConnectionRow(
+                index = i + 2,
+                title = host.hostname.uppercase(Locale.ROOT),
+                detail = "${host.ip}:${host.port} · ${host.width}×${host.height} @ ${host.fps} Hz",
+                live = true,
+                onClick = { onConnectHost(host) },
+            )
+        }
+        if (state.discoveredHosts.isEmpty()) {
+            Text(
+                text = "Las PCs con Sideglass abierto en tu red Wi-Fi aparecen acá.",
+                style = MaterialTheme.typography.bodySmall,
+                color = muted,
+                modifier = Modifier.padding(start = 44.dp, top = 14.dp, bottom = 14.dp),
+            )
+            HairLine()
+        }
+
+        val manualIndex = state.discoveredHosts.size + 2
+        val open = manualOpen || state.errorMessage != null
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { manualOpen = !manualOpen }
+                .padding(vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Conexión manual",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
+                text = String.format(Locale.ROOT, "%02d", manualIndex),
+                style = SgType.label,
+                color = if (open) MaterialTheme.colorScheme.primary else muted,
+                modifier = Modifier.width(44.dp),
             )
-            OutlinedTextField(
-                value = state.manualIp,
-                onValueChange = onManualIpChanged,
-                label = { Text("IP del PC (ej. 192.168.1.50)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+            Column(modifier = Modifier.weight(1f)) {
+                Text("MANUAL", style = SgType.title, color = MaterialTheme.colorScheme.onBackground)
+                Text("IP y puerto de la PC", style = SgType.mono, color = muted)
+            }
+            Text(
+                text = if (open) "−" else "+",
+                style = SgType.title,
+                color = if (open) MaterialTheme.colorScheme.primary else muted,
             )
-            OutlinedTextField(
-                value = state.manualPort,
-                onValueChange = onManualPortChanged,
-                label = { Text("Puerto TCP") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (state.errorMessage != null) {
+        }
+        AnimatedVisibility(visible = open) {
+            Column(
+                modifier = Modifier.padding(start = 44.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                val fieldColors = OutlinedTextFieldDefaults.colors(
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                )
+                OutlinedTextField(
+                    value = state.manualIp,
+                    onValueChange = onManualIpChanged,
+                    label = { Text("IP de la PC (ej. 192.168.1.50)") },
+                    singleLine = true,
+                    textStyle = SgType.mono.copy(color = MaterialTheme.colorScheme.onBackground),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = state.manualPort,
+                    onValueChange = onManualPortChanged,
+                    label = { Text("Puerto TCP") },
+                    singleLine = true,
+                    textStyle = SgType.mono.copy(color = MaterialTheme.colorScheme.onBackground),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = onConnectManual,
+                    shape = RoundedCornerShape(6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Text("CONECTAR", style = SgType.label)
+                }
+            }
+        }
+        HairLine()
+
+        if (state.errorMessage != null) {
+            Row(
+                modifier = Modifier.padding(top = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.dp)
+                        .height(36.dp)
+                        .background(MaterialTheme.colorScheme.error),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = state.errorMessage,
-                    color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
-            }
-            Button(
-                onClick = onConnectManual,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp),
-            ) {
-                Text("Conectar", fontWeight = FontWeight.SemiBold)
             }
         }
     }
 }
 
 @Composable
-private fun HostCard(
-    host: HostEndpoint,
-    onConnect: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun ConnectionRow(
+    index: Int,
+    title: String,
+    detail: String,
+    onClick: () -> Unit,
+    live: Boolean = false,
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shape = RoundedCornerShape(12.dp),
-        modifier = modifier.fillMaxWidth(),
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val accent = MaterialTheme.colorScheme.primary
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = host.hostname,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${host.ip}:${host.port} · ${host.width}×${host.height} @ ${host.fps}Hz",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        Text(
+            text = String.format(Locale.ROOT, "%02d", index),
+            style = SgType.label,
+            color = muted,
+            modifier = Modifier.width(44.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (live) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(LocalSideglassColors.current.ok, CircleShape),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                Text(title, style = SgType.title, color = MaterialTheme.colorScheme.onBackground)
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            OutlinedButton(
-                onClick = onConnect,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
-            ) {
-                Text("Abrir")
-            }
+            Text(detail, style = SgType.mono, color = muted)
         }
+        Text("CONECTAR  →", style = SgType.label, color = accent)
     }
+    HairLine()
+}
+
+@Composable
+private fun HairLine() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(MaterialTheme.colorScheme.outline),
+    )
 }
