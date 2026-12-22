@@ -333,7 +333,7 @@ void watcher_loop(Shared& sh) {
 }
 
 // Twice a second, while the window is drawing the stage, takes a small GDI picture of the virtual
-// monitor. It never touches the Desktop Duplication + encoder device (see AGENTS.md lessons).
+// monitor. It never touches the Desktop Duplication + encoder device.
 void preview_loop(Shared& sh) {
     constexpr int kThumbW = 480;
     for (;;) {
@@ -421,7 +421,7 @@ void task_loop(Shared& sh) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Look & feel — optical instrument: graphite + crystal cyan (see DESIGN.md)
+// Look & feel — optical instrument: graphite + crystal cyan
 // ---------------------------------------------------------------------------------------------
 constexpr ImVec4 rgb(int r, int g, int b, float a = 1.0f) { return ImVec4(r / 255.f, g / 255.f, b / 255.f, a); }
 

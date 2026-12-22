@@ -15,7 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 
-// Tokens from DESIGN.md: graphite + crystal cyan ("optical instrument").
+// Tokens: graphite + crystal cyan ("optical instrument").
 
 data class SideglassExtraColors(
     val well: Color,
