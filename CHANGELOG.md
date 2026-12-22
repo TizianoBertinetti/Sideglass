@@ -1,0 +1,31 @@
+# Cambios
+
+## 0.5.0 (sin publicar)
+
+Primera versión pensada para que la use otra persona.
+
+### Seguridad
+- La conexión ahora exige emparejamiento: clave de 32 bytes por QR, código manual o automática por USB.
+- Autenticación mutua y AES-256-GCM en TCP y UDP, con claves separadas por sentido y canal y protección
+  contra repeticiones. Un equipo sin emparejar no puede ver la pantalla ni mandar toques.
+- La clave de la PC se guarda con DPAPI y la de la tablet con Android Keystore.
+- Las DLL se cargan desde System32 y los programas del proceso elevado, por ruta completa.
+
+### Instalación
+- El setup instala el driver firmado de Virtual Display Driver (26.12.3, con SHA-256 comprobado) en vez
+  del paquete de winget, que solo traía la app de control, y verifica que el monitor virtual quede instalado.
+- No pisa una `vdd_settings.xml` existente: la respalda y solo agrega las resoluciones que faltan.
+- Opción para quitar lo que agregó el setup, sin pisar lo que se haya cambiado después en `vdd_settings.xml`.
+- Sin monitor virtual ya no se transmite un monitor físico, salvo que se lo elija.
+- El exe ya no necesita el Visual C++ Redistributable y tiene información de versión.
+
+### Otros
+- El programa pasa a llamarse SideGlass (exe, firewall, carpeta de datos). Los datos de `TwinScreen` se migran.
+- Aviso de red pública, de versiones distintas entre PC y tablet y de versión nueva (se puede apagar).
+- Con Media Foundation ya no se anuncia intra-refresh: la app pide un cuadro clave tras una pérdida.
+- La resolución recomendada depende de lo que decodifica la tablet, no de un modelo en particular.
+- La app solo barre la subred si no encontró ninguna PC.
+- Se conserva el registro de la sesión anterior.
+
+### Compatibilidad
+- El protocolo cambió: la PC y la tablet tienen que tener las dos la 0.5.0 o posterior.

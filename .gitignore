@@ -18,3 +18,10 @@ Thumbs.db
 # Kotlin / logs
 android/.kotlin/
 *.log
+
+# Paquetes de release y firma (nunca en git)
+dist/
+android/keystore.properties
+*.jks
+*.keystore
+*.pfx

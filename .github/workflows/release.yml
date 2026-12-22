@@ -1,0 +1,77 @@
+name: Build y release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Tests y paquete
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-java@v4.7.1
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: La etiqueta coincide con VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -TotalCount 1).Trim()
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "La etiqueta $env:GITHUB_REF_NAME no es v$version" }
+
+      # La firma sale de secretos del repo. Con etiqueta, sin keystore no hay release: la clave de debug
+      # cambia en cada runner y la versión siguiente no se podría instalar encima de la anterior.
+      - name: Preparar la firma del APK
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIDEGLASS_KEYSTORE_BASE64 }}
+        run: |
+          if (-not $env:KEYSTORE_BASE64) { throw "Falta el secreto SIDEGLASS_KEYSTORE_BASE64: no se arma una release con el APK de depuración." }
+          $path = Join-Path $env:RUNNER_TEMP "sideglass.keystore"
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:KEYSTORE_BASE64))
+          "SIDEGLASS_KEYSTORE=$path" >> $env:GITHUB_ENV
+
+      - name: Tests, APK, exe y paquete
+        shell: pwsh
+        env:
+          SIDEGLASS_KEYSTORE_PASSWORD: ${{ secrets.SIDEGLASS_KEYSTORE_PASSWORD }}
+          SIDEGLASS_KEY_ALIAS: ${{ secrets.SIDEGLASS_KEY_ALIAS }}
+          SIDEGLASS_KEY_PASSWORD: ${{ secrets.SIDEGLASS_KEY_PASSWORD }}
+        run: ./scripts/package.ps1
+
+      - name: Guardar el paquete para el job de release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  release:
+    name: Release en borrador
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: Crear el borrador (lo publica una persona)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft
+          --title "SideGlass $GITHUB_REF_NAME" --notes "Ver CHANGELOG.md. SHA-256 en SHA256SUMS.txt."
