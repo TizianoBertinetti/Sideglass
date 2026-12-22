@@ -1,13 +1,18 @@
 #include "gui.hpp"
 
 #include "adb.hpp"
+#include "net_raii.hpp"
 #include "app_paths.hpp"
 #include "display_manager.hpp"
 #include "host_server.hpp"
 #include "log_sink.hpp"
+#include "logic.hpp"
 #include "preview_capture.hpp"
 #include "process_util.hpp"
+#include "qr.hpp"
 #include "system_setup.hpp"
+#include "update_check.hpp"
+#include "version.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -51,11 +56,11 @@ namespace twinscreen {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr wchar_t kWindowClass[] = L"TwinScreenHostWindow";
-constexpr const char* kVersionLabel = "v0.4";
+constexpr wchar_t kWindowClass[] = L"SideGlassHostWindow";
+constexpr const char* kVersionLabel = "v" SIDEGLASS_VERSION;
 
 // ---------------------------------------------------------------------------------------------
-// Settings (%LOCALAPPDATA%\TwinScreen\settings.ini)
+// Settings (%LOCALAPPDATA%\SideGlass\settings.ini)
 // ---------------------------------------------------------------------------------------------
 struct Settings {
     int fps = 60;
@@ -68,7 +73,21 @@ struct Settings {
     int theme = 0;         // 0 auto (Windows), 1 dark, 2 light
     int tablet_w_mm = 0;   // last physical screen size the tablet reported (0 = never)
     int tablet_h_mm = 0;
+    int tablet_max_w = 0; // decoder limits of the last tablet (0 = never)
+    int tablet_max_h = 0;
+    int tablet_max_blocks = 0;
+    bool check_updates = true;
+    Key key{};            // pairing key: lives in pairing.key (DPAPI), never in settings.ini
 };
+
+// Decoder limits of the last tablet; until one connects, 1080p (every Android decodes it).
+ClientHello tablet_limits(const Settings& s) {
+    ClientHello limits{};
+    limits.max_width = static_cast<uint16_t>(s.tablet_max_w > 0 ? s.tablet_max_w : 1920);
+    limits.max_height = static_cast<uint16_t>(s.tablet_max_h > 0 ? s.tablet_max_h : 1088);
+    limits.max_blocks_per_frame = static_cast<uint32_t>(s.tablet_max_w > 0 ? s.tablet_max_blocks : 8160);
+    return limits;
+}
 
 bool system_prefers_dark() {
     DWORD val = 1;
@@ -109,6 +128,10 @@ Settings load_settings() {
         else if (k == "theme") s.theme = std::clamp(v, 0, 2);
         else if (k == "tablet_w_mm") s.tablet_w_mm = std::clamp(v, 0, 1000);
         else if (k == "tablet_h_mm") s.tablet_h_mm = std::clamp(v, 0, 1000);
+        else if (k == "tablet_max_w") s.tablet_max_w = std::clamp(v, 0, 16384);
+        else if (k == "tablet_max_h") s.tablet_max_h = std::clamp(v, 0, 16384);
+        else if (k == "tablet_max_blocks") s.tablet_max_blocks = std::clamp(v, 0, 1'000'000);
+        else if (k == "check_updates") s.check_updates = v != 0;
     }
     return s;
 }
@@ -118,7 +141,9 @@ void save_settings(const Settings& s) {
     f << "fps=" << s.fps << "\nbitrate_mbps=" << s.bitrate_mbps << "\nencoder=" << s.encoder
       << "\ndisplay=" << s.display << "\nkeep_hdr=" << (s.keep_hdr ? 1 : 0)
       << "\nauto_usb=" << (s.auto_usb ? 1 : 0) << "\nautostart=" << (s.autostart ? 1 : 0)
-      << "\ntheme=" << s.theme << "\ntablet_w_mm=" << s.tablet_w_mm << "\ntablet_h_mm=" << s.tablet_h_mm << "\n";
+      << "\ntheme=" << s.theme << "\ntablet_w_mm=" << s.tablet_w_mm << "\ntablet_h_mm=" << s.tablet_h_mm
+      << "\ntablet_max_w=" << s.tablet_max_w << "\ntablet_max_h=" << s.tablet_max_h
+      << "\ntablet_max_blocks=" << s.tablet_max_blocks << "\ncheck_updates=" << (s.check_updates ? 1 : 0) << "\n";
 }
 
 HostConfig to_config(const Settings& s) {
@@ -130,6 +155,7 @@ HostConfig to_config(const Settings& s) {
                                : EncoderBackend::Auto;
     if (s.display >= 0) c.requested_display = s.display;
     c.keep_hdr = s.keep_hdr;
+    c.key = s.key;
     return c;
 }
 
@@ -183,6 +209,9 @@ struct Shared {
     std::set<std::string> prepared; // USB devices with tunnel + app launched for this server run
     bool server_running = false;
     bool auto_usb = true;
+    std::string pair_uri;                // handed to USB tablets through adb
+    bool public_network = false;
+    std::string update_version;          // newer release on GitHub ("" = none known)
 
     VirtualDisplayStatus vdd;
     std::vector<DisplayInfo> displays; // active Windows displays with desktop coordinates
@@ -214,24 +243,32 @@ struct Shared {
 
 // Polls adb and the displays every ~1.5 s; prepares newly plugged USB tablets.
 void watcher_loop(Shared& sh) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     std::optional<Adb> adb;
-    if (auto p = Adb::find()) adb.emplace(*p);
-    {
-        std::lock_guard lock(sh.mtx);
-        sh.adb_path = adb ? std::optional(adb->path()) : std::nullopt;
-    }
     const bool fw = firewall_rules_present();
     {
         std::lock_guard lock(sh.mtx);
         sh.firewall_ok = fw;
     }
-    for (;;) {
+    for (unsigned tick = 0;; ++tick) {
+        // adb may be installed while the window is open: look again every ~15 s until found.
+        if (!adb && tick % 10 == 0) {
+            if (auto p = Adb::find()) adb.emplace(*p);
+            std::lock_guard lock(sh.mtx);
+            sh.adb_path = adb ? std::optional(adb->path()) : std::nullopt;
+        }
+        if (tick % 10 == 0) {
+            const bool is_public = public_network_warning();
+            std::lock_guard lock(sh.mtx);
+            sh.public_network = is_public;
+        }
         auto vdd = query_virtual_display();
         auto displays = enumerate_displays();
         std::vector<AdbDevice> devs;
         if (adb) devs = adb->devices();
 
         bool running = false, auto_usb = false;
+        std::string pair_uri;
         std::map<std::string, bool> installed;
         std::set<std::string> prepared;
         {
@@ -240,6 +277,7 @@ void watcher_loop(Shared& sh) {
             sh.displays = std::move(displays);
             running = sh.server_running;
             auto_usb = sh.auto_usb;
+            pair_uri = sh.pair_uri;
             installed = sh.app_installed;
             // Forget devices that were unplugged so they are prepared again when they come back.
             for (auto it = sh.prepared.begin(); it != sh.prepared.end();) {
@@ -260,15 +298,25 @@ void watcher_loop(Shared& sh) {
             }
             if (running && auto_usb && !prepared.contains(d.serial) && installed[d.serial]) {
                 std::string err;
+                const auto version = adb->app_version(d.serial);
+                const bool paired = adb->pair(d.serial, pair_uri);
                 const bool ok = adb->reverse(d.serial, kDefaultStreamPort, err) &&
                                 adb->launch_app(d.serial, kDefaultStreamPort, err);
                 {
                     std::lock_guard lock(sh.mtx);
                     sh.prepared.insert(d.serial); // once per plug-in, even on error (no retry storm)
                 }
-                sh.set_notice(ok ? std::format("Tablet USB lista ({}): app abierta.", d.model.empty() ? d.serial : d.model)
-                                 : "No se pudo abrir la app por USB: " + err,
-                              !ok);
+                if (!version.empty() && version != SIDEGLASS_VERSION) {
+                    sh.set_notice(std::format("La app de la tablet es {} y este programa {}: tocá Actualizar app "
+                                              "en la sección Tablet.", version, SIDEGLASS_VERSION), true);
+                } else if (ok && !paired) {
+                    sh.set_notice("No se pudo emparejar por USB: emparejá con el QR (sección Tablet).", true);
+                } else {
+                    sh.set_notice(ok ? std::format("Tablet USB lista ({}): app abierta.",
+                                                   d.model.empty() ? d.serial : d.model)
+                                     : "No se pudo abrir la app por USB: " + err,
+                                  !ok);
+                }
             }
         }
         {
@@ -278,9 +326,10 @@ void watcher_loop(Shared& sh) {
 
         std::unique_lock lock(sh.mtx);
         sh.cv.wait_for(lock, std::chrono::milliseconds(1500), [&] { return sh.quit || sh.watch_now; });
-        if (sh.quit) return;
+        if (sh.quit) break;
         sh.watch_now = false;
     }
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 // Twice a second, while the window is drawing the stage, takes a small GDI picture of the virtual
@@ -443,6 +492,33 @@ constexpr Palette light_palette() {
 Palette resolve_palette(int theme_setting) {
     const bool use_dark = (theme_setting == 1) || (theme_setting == 0 && system_prefers_dark());
     return use_dark ? dark_palette() : light_palette();
+}
+
+// Copia un secreto pidiéndole a Windows que no lo guarde en el historial (Win+V) ni lo sincronice.
+// Si no se pueden marcar esas exclusiones, no se copia.
+bool copy_secret(HWND owner, const std::string& text) {
+    if (!OpenClipboard(owner)) return false;
+    auto put = [](UINT format, const void* data, size_t size) {
+        HGLOBAL mem = format ? GlobalAlloc(GMEM_MOVEABLE, size) : nullptr;
+        if (!mem) return false;
+        void* dst = GlobalLock(mem);
+        if (dst) {
+            std::memcpy(dst, data, size);
+            GlobalUnlock(mem);
+            if (SetClipboardData(format, mem)) return true; // desde acá la memoria es de Windows
+        }
+        GlobalFree(mem);
+        return false;
+    };
+    const DWORD no = 0;
+    const std::wstring wide = widen(text);
+    const bool ok = EmptyClipboard() &&
+                    put(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &no, sizeof(no)) &&
+                    put(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &no, sizeof(no)) &&
+                    put(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"), &no, sizeof(no)) &&
+                    put(CF_UNICODETEXT, wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
+    CloseClipboard();
+    return ok;
 }
 
 void apply_window_theme(HWND hwnd, const Palette& p) {
@@ -693,6 +769,15 @@ public:
         update_live_preview(s);
         update_preview_texture();
         const LiveStats st = server_.stats();
+        if (st.alert_id != last_alert_ && !st.alert.empty()) sh_.set_notice(st.alert, true);
+        last_alert_ = st.alert_id;
+        if (st.state == LiveStats::State::Streaming && st.decoder_max_w > 0 &&
+            (settings_.tablet_max_w != st.decoder_max_w || settings_.tablet_max_h != st.decoder_max_h)) {
+            settings_.tablet_max_w = st.decoder_max_w;
+            settings_.tablet_max_h = st.decoder_max_h;
+            settings_.tablet_max_blocks = static_cast<int>(st.decoder_max_blocks);
+            save_settings(settings_);
+        }
         if (st.state == LiveStats::State::Streaming && st.screen_w_mm > 0 && st.screen_h_mm > 0 &&
             (settings_.tablet_w_mm != st.screen_w_mm || settings_.tablet_h_mm != st.screen_h_mm)) {
             settings_.tablet_w_mm = st.screen_w_mm;
@@ -727,7 +812,7 @@ public:
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
             if (ImGui::BeginChild("##side", ImVec2(side_w, h))) {
                 draw_notice(s);
-                draw_telemetry(st);
+                draw_telemetry(st, s);
                 ImGui::Dummy(ImVec2(0, dp(8)));
                 draw_sections(st, s);
             }
@@ -738,7 +823,7 @@ public:
             const float fit_h = (avail_w - dp(160)) * layout_aspect_ + dp(122);
             draw_stage(st, s, avail_w, std::clamp(fit_h, dp(260), dp(520)));
             draw_notice(s);
-            draw_telemetry(st);
+            draw_telemetry(st, s);
             ImGui::Dummy(ImVec2(0, dp(8)));
             draw_sections(st, s);
         }
@@ -761,6 +846,8 @@ private:
         std::map<std::string, bool> installed;
         std::optional<std::filesystem::path> adb_path;
         std::optional<bool> firewall_ok;
+        bool public_network = false;
+        std::string update_version;
         std::string busy;
         std::string notice;
         bool notice_error = false;
@@ -777,12 +864,8 @@ private:
             }
             return nullptr;
         }
-        bool has_recommended_mode() const {
-            return std::any_of(vdd.modes.begin(), vdd.modes.end(),
-                               [](const DisplayMode& m) { return m.width == 1728 && m.height == 1080; });
-        }
         bool needs_setup() const {
-            return !vdd.driver_present || (firewall_ok.has_value() && !*firewall_ok) || !has_recommended_mode();
+            return !vdd.driver_present || (firewall_ok.has_value() && !*firewall_ok);
         }
     };
 
@@ -795,6 +878,8 @@ private:
         s.installed = sh_.app_installed;
         s.adb_path = sh_.adb_path;
         s.firewall_ok = sh_.firewall_ok;
+        s.public_network = sh_.public_network;
+        s.update_version = sh_.update_version;
         s.busy = sh_.busy;
         s.notice = sh_.notice;
         s.notice_error = sh_.notice_error;
@@ -1572,7 +1657,7 @@ private:
     }
 
     // --- Telemetry: readouts, host latency bar and fps trace --------------------------------
-    void draw_telemetry(const LiveStats& st) {
+    void draw_telemetry(const LiveStats& st, const Snap& s) {
         auto* dl = ImGui::GetWindowDrawList();
         const bool live = st.state == LiveStats::State::Streaming;
         const float w = ImGui::GetContentRegionAvail().x;
@@ -1660,10 +1745,16 @@ private:
         ImGui::SetCursorScreenPos(p);
         std::string detail;
         if (st.state == LiveStats::State::Stopped) {
-            detail = "Tocá INICIAR. Por USB la app se abre sola en la tablet; por Wi-Fi abrí Sideglass en la tablet y elegí esta PC.";
+            detail = "Tocá INICIAR. Por USB la app se abre sola en la tablet; por Wi-Fi abrí SideGlass en la tablet y elegí esta PC.";
         } else if (st.state == LiveStats::State::Waiting) {
             detail = "Esperando que la tablet se conecte por USB o Wi-Fi.";
-            if (!st.display.empty()) detail += " Pantalla a transmitir: " + st.display + ".";
+            if (settings_.display < 0 && std::none_of(s.displays.begin(), s.displays.end(),
+                                                      [](const DisplayInfo& d) { return d.is_virtual; })) {
+                detail += " No hay monitor virtual: no se transmite ninguna pantalla hasta que lo configures o "
+                          "elijas una en «Pantalla a capturar».";
+            } else if (!st.display.empty()) {
+                detail += " Pantalla a transmitir: " + st.display + ".";
+            }
         } else {
             detail = std::format("{} · {}×{} · {} · {}", st.client_ip, st.width, st.height,
                                  st.udp ? "Wi-Fi (UDP)" : "USB (TCP)", st.encoder);
@@ -1768,7 +1859,11 @@ private:
 
         // 04 SISTEMA
         const bool setup = s.needs_setup();
-        if (section_header(3, "SISTEMA", setup ? "FALTA CONFIGURAR" : "LISTO", setup ? palette_.warn : palette_.muted)) {
+        const std::string sum4 = setup               ? "FALTA CONFIGURAR"
+                                 : s.public_network  ? "RED PÚBLICA"
+                                 : !s.update_version.empty() ? "HAY VERSIÓN NUEVA"
+                                                             : "LISTO";
+        if (section_header(3, "SISTEMA", sum4, setup || s.public_network ? palette_.warn : palette_.muted)) {
             begin_section_body();
             draw_sec_system(s);
             end_section_body();
@@ -1805,9 +1900,15 @@ private:
                     }
                 }
             }
-            auto mode_label = [](const DisplayMode& m) {
+            const ClientHello limits = tablet_limits(settings_);
+            std::vector<std::array<uint16_t, 2>> sizes;
+            for (const auto& m : vdd.modes) sizes.push_back({m.width, m.height});
+            const int best = recommended_mode(sizes, limits, settings_.tablet_w_mm, settings_.tablet_h_mm);
+            auto mode_label = [&](const DisplayMode& m) {
                 std::string str = std::format("{} × {} @ {} Hz", m.width, m.height, m.hz);
-                if (m.width == 1728 && m.height == 1080) str += "   recomendada, sin escalado";
+                if (best >= 0 && m.width == sizes[best][0] && m.height == sizes[best][1]) {
+                    str += "   recomendada, sin escalado";
+                }
                 return str;
             };
             const float apply_w = ImGui::CalcTextSize("Aplicar").x + dp(28);
@@ -1834,10 +1935,9 @@ private:
                 });
             }
             ImGui::EndDisabled();
-            if (!s.has_recommended_mode()) {
-                dim_text("Falta la resolución recomendada 1728×1080: usá «Configurar Windows» en Sistema.");
-            } else if (vdd.current.width > 1920 || vdd.current.height > 1088) {
-                dim_text("La tablet decodifica hasta 1920×1088: esta resolución se escala antes de enviarla.");
+            if (settings_.tablet_max_w > 0 && !fits_decoder(vdd.current.width, vdd.current.height, limits)) {
+                dim_text(std::format("La tablet decodifica hasta {}×{}: esta resolución se escala antes de enviarla.",
+                                     limits.max_width, limits.max_height));
             }
         }
 
@@ -1880,15 +1980,17 @@ private:
             const bool checked = it != s.installed.end();
             const bool has_app = checked && it->second;
             if (checked && !has_app) {
-                status_line(palette_.warn, "La app Sideglass no está instalada en la tablet.", &palette_.warn);
+                status_line(palette_.warn, "La app SideGlass no está instalada en la tablet.", &palette_.warn);
             }
             ImGui::BeginDisabled(is_busy || st.state == LiveStats::State::Stopped || !has_app);
             if (primary_button("Abrir app")) {
                 const std::string serial = usb->serial;
                 const auto path = *s.adb_path;
-                post_task("Abriendo la app por USB", [this, serial, path] {
+                const std::string uri = pairing_uri(settings_.key, get_local_hostname());
+                post_task("Abriendo la app por USB", [this, serial, path, uri] {
                     Adb adb(path);
                     std::string err;
+                    adb.pair(serial, uri);
                     const bool ok = adb.reverse(serial, kDefaultStreamPort, err) &&
                                     adb.launch_app(serial, kDefaultStreamPort, err);
                     sh_.set_notice(ok ? "App abierta en la tablet." : "No se pudo abrir la app: " + err, !ok);
@@ -1911,6 +2013,10 @@ private:
         } else {
             status_line(palette_.muted, "Conectá la tablet por cable con la Depuración USB activada.");
         }
+        if (!s.adb_path && ImGui::Button("Descargar Android Platform-Tools")) {
+            ShellExecuteW(nullptr, L"open", L"https://developer.android.com/tools/releases/platform-tools", nullptr,
+                          nullptr, SW_SHOWNORMAL);
+        }
         if (ImGui::Checkbox("Abrir la app sola al conectar el cable", &settings_.auto_usb)) settings_changed();
 
         ImGui::Dummy(ImVec2(0, dp(6)));
@@ -1920,10 +2026,82 @@ private:
         status_line(st.state != LiveStats::State::Stopped ? palette_.ok : palette_.muted,
                     ips.empty() ? std::string("Sin IP local") : ips);
         dim_text("La app encuentra esta PC sola en la misma red. Puertos: 55101 TCP y 55100 UDP.");
+        if (s.public_network) {
+            status_line(palette_.warn, "Windows marca esta red como pública: el firewall bloquea la conexión por "
+                                       "Wi-Fi. Si es tu red, cambiala a privada en Configuración > Red e Internet.");
+        }
         if (!ips_.empty() && ImGui::Button("Copiar IP")) {
             ImGui::SetClipboardText(ips_.front().c_str());
             sh_.set_notice("IP copiada: " + ips_.front(), false);
         }
+        draw_pairing();
+    }
+
+    // QR and manual code. Hidden until asked for: whoever sees them can connect.
+    void draw_pairing() {
+        ImGui::Dummy(ImVec2(0, dp(6)));
+        sub_label("EMPAREJAMIENTO");
+        dim_text("Solo una tablet emparejada puede conectarse. Por USB se empareja sola.");
+        if (ImGui::Button(show_pairing_ ? "Ocultar QR y código" : "Emparejar por Wi-Fi (mostrar QR)")) {
+            show_pairing_ = !show_pairing_;
+        }
+        if (!show_pairing_) return;
+
+        const std::string uri = pairing_uri(settings_.key, get_local_hostname());
+        if (const auto code = qr::encode(uri)) {
+            // Always black on white with a quiet zone, in both themes, so the camera reads it.
+            const float cell = std::floor(std::max(2.0f, dp(220) / static_cast<float>(code->size + 8)));
+            const float side = cell * static_cast<float>(code->size + 8);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            auto* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + side, p.y + side), IM_COL32_WHITE);
+            for (int y = 0; y < code->size; ++y) {
+                for (int x = 0; x < code->size; ++x) {
+                    if (!code->dark(x, y)) continue;
+                    const ImVec2 a(p.x + (x + 4) * cell, p.y + (y + 4) * cell);
+                    dl->AddRectFilled(a, ImVec2(a.x + cell, a.y + cell), IM_COL32_BLACK);
+                }
+            }
+            ImGui::Dummy(ImVec2(side, side));
+        }
+        dim_text("En la app: Emparejar con QR. Sin cámara, escribí este código:");
+        const std::string manual = pairing_code(settings_.key);
+        ImGui::PushFont(fonts_.mono, 13.0f);
+        ImGui::TextWrapped("%s", manual.c_str());
+        ImGui::PopFont();
+        if (ImGui::Button("Copiar código")) {
+            if (copy_secret(static_cast<HWND>(ImGui::GetMainViewport()->PlatformHandleRaw), manual)) {
+                sh_.set_notice("Código copiado (fuera del historial del portapapeles). Borralo al terminar.", false);
+            } else {
+                sh_.set_notice("No se pudo copiar el código.", true);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(confirm_new_key_ ? "Confirmar: desemparejar todas" : "Generar clave nueva")) {
+            if (!confirm_new_key_) {
+                confirm_new_key_ = true;
+            } else {
+                confirm_new_key_ = false;
+                renew_key();
+            }
+        }
+    }
+
+    void renew_key() {
+        Key key{};
+        if (!random_bytes(key) || !save_key(app_data_dir() / "pairing.key", key)) {
+            sh_.set_notice("No se pudo generar la clave nueva.", true);
+            return;
+        }
+        settings_.key = key;
+        {
+            std::lock_guard lock(sh_.mtx);
+            sh_.pair_uri = pairing_uri(key, get_local_hostname());
+            sh_.prepared.clear(); // USB tablets get the new key right away
+        }
+        server_.update_config(to_config(settings_));
+        if (server_.running()) restart_server(); // drops whoever was connected with the old key
+        sh_.set_notice("Clave nueva: volvé a emparejar las tablets.", false);
     }
 
     bool apk_available() {
@@ -1933,8 +2111,8 @@ private:
             const auto dir = exe_path().parent_path();
             if (has_resource(kResApk)) {
                 apk_source_ = "embedded";
-            } else if (std::filesystem::exists(dir / "TwinScreen.apk", ec)) {
-                apk_source_ = (dir / "TwinScreen.apk").string();
+            } else if (std::filesystem::exists(dir / "SideGlass.apk", ec)) {
+                apk_source_ = (dir / "SideGlass.apk").string();
             }
         }
         return !apk_source_.empty();
@@ -1950,7 +2128,7 @@ private:
                     sh_.set_notice("No se pudo leer la app embebida.", true);
                     return;
                 }
-                apk = app_data_dir() / "TwinScreen.apk";
+                apk = app_data_dir() / "SideGlass.apk";
                 std::ofstream f(apk, std::ios::binary | std::ios::trunc);
                 f.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
             }
@@ -2010,14 +2188,10 @@ private:
                     s.vdd.driver_present ? "Monitor virtual instalado." : "Falta el monitor virtual.");
         if (s.firewall_ok.has_value()) {
             status_line(*s.firewall_ok ? palette_.ok : palette_.warn,
-                        *s.firewall_ok ? "Firewall: puertos de Sideglass abiertos en red privada."
+                        *s.firewall_ok ? "Firewall: puertos de SideGlass abiertos en red privada."
                                        : "Firewall: faltan las reglas para Wi-Fi.");
         }
-        if (s.vdd.driver_present) {
-            status_line(s.has_recommended_mode() ? palette_.ok : palette_.warn,
-                        s.has_recommended_mode() ? "Resolución 1728×1080 disponible."
-                                                 : "Falta la resolución 1728×1080.");
-        }
+        if (s.public_network) status_line(palette_.warn, "La red actual es pública: Wi-Fi no va a conectar.");
         ImGui::BeginDisabled(is_busy);
         const bool clicked = s.needs_setup() ? primary_button("Configurar Windows (administrador)")
                                              : ImGui::Button("Reparar configuración (administrador)");
@@ -2026,7 +2200,7 @@ private:
             post_task("Configurando Windows (aceptá el aviso de administrador)", [this] {
                 std::error_code ec;
                 std::filesystem::remove(setup_log_path(), ec);
-                const int code = run_elevated_setup();
+                const int code = run_elevated(L"--setup");
                 std::ifstream f(setup_log_path());
                 std::string line;
                 while (std::getline(f, line)) {
@@ -2040,6 +2214,26 @@ private:
                 if (code == -1) sh_.set_notice("Configuración cancelada.", true);
                 else if (code == 0) sh_.set_notice("Windows configurado.", false);
                 else sh_.set_notice("La configuración terminó con errores (ver el registro).", true);
+            });
+        }
+        ImGui::BeginDisabled(is_busy);
+        const bool undo = ImGui::Button(confirm_uninstall_ ? "Confirmar: quitar lo que agregó SideGlass"
+                                                           : "Desinstalar la configuración (administrador)");
+        ImGui::EndDisabled();
+        if (undo && !confirm_uninstall_) {
+            confirm_uninstall_ = true;
+        } else if (undo) {
+            confirm_uninstall_ = false;
+            post_task("Quitando la configuración (aceptá el aviso de administrador)", [this] {
+                const int code = run_elevated(L"--uninstall");
+                const bool fw_ok = firewall_rules_present();
+                {
+                    std::lock_guard lock(sh_.mtx);
+                    sh_.firewall_ok = fw_ok;
+                }
+                if (code == -1) sh_.set_notice("Cancelado.", true);
+                else if (code == 0) sh_.set_notice("Se quitó lo que había agregado SideGlass.", false);
+                else sh_.set_notice("No se pudo quitar todo (ver setup.log en la carpeta de registros).", true);
             });
         }
 
@@ -2057,7 +2251,19 @@ private:
             theme_dirty_ = true;
             settings_changed();
         }
-        if (ImGui::Checkbox("Empezar a transmitir al abrir Sideglass", &settings_.autostart)) settings_changed();
+        if (ImGui::Checkbox("Empezar a transmitir al abrir SideGlass", &settings_.autostart)) settings_changed();
+
+        ImGui::Dummy(ImVec2(0, dp(6)));
+        sub_label("VERSIÓN " SIDEGLASS_VERSION);
+        if (ImGui::Checkbox("Avisar si hay una versión nueva (consulta GitHub al abrir)", &settings_.check_updates)) {
+            settings_changed();
+        }
+        if (!s.update_version.empty()) {
+            status_line(palette_.accent, "Hay una versión nueva: " + s.update_version);
+            if (ImGui::Button("Ver la descarga")) {
+                ShellExecuteW(nullptr, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
 
         ImGui::Dummy(ImVec2(0, dp(6)));
         sub_label("REGISTRO");
@@ -2096,6 +2302,10 @@ private:
     uint64_t last_sample_ = 0;
     int mode_sel_ = -1;
     bool apk_checked_ = false;
+    bool show_pairing_ = false;
+    bool confirm_new_key_ = false;
+    bool confirm_uninstall_ = false;
+    uint64_t last_alert_ = 0;
     std::string apk_source_;
     int open_section_ = -1;
     std::optional<DisplayPosition> drag_target_; // side the glass is being dragged to
@@ -2120,7 +2330,7 @@ private:
 
 int run_gui() {
     // One instance only: a second launch brings the existing window to the front.
-    HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\TwinScreenHost");
+    HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\SideGlassHost");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND other = FindWindowW(kWindowClass, nullptr)) {
             ShowWindow(other, SW_RESTORE);
@@ -2130,7 +2340,8 @@ int run_gui() {
     }
 
     LogSink::instance().install(false);
-    std::cout << "[gui] Sideglass " << "0.4.0" << " - datos en " << app_data_dir().string() << "\n";
+    // Sin expandir: la ruta real lleva el nombre de usuario y el registro se comparte al pedir soporte.
+    std::cout << "[gui] SideGlass " SIDEGLASS_VERSION " - datos en %LOCALAPPDATA%\\SideGlass\n";
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
@@ -2159,6 +2370,12 @@ int run_gui() {
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
     Settings settings = load_settings();
+    {
+        std::string key_error;
+        const auto key = load_or_create_key(app_data_dir() / "pairing.key", key_error);
+        if (key) settings.key = *key;
+        else std::cerr << "[gui] " << key_error << "\n"; // the server refuses to start without a key
+    }
     const Palette init_pal = resolve_palette(settings.theme);
 
     const int w = static_cast<int>(720 * g_dpi_scale);
@@ -2166,12 +2383,12 @@ int run_gui() {
     const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
     const int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
 
-    HWND hwnd = CreateWindowExW(0, kWindowClass, L"Sideglass", WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr,
+    HWND hwnd = CreateWindowExW(0, kWindowClass, L"SideGlass", WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr,
                                 inst, nullptr);
     apply_window_theme(hwnd, init_pal);
 
     if (!g_gfx.create(hwnd)) {
-        MessageBoxW(nullptr, L"No se pudo iniciar Direct3D 11.", L"Sideglass", MB_ICONERROR);
+        MessageBoxW(nullptr, L"No se pudo iniciar Direct3D 11.", L"SideGlass", MB_ICONERROR);
         return 1;
     }
     ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -2190,11 +2407,21 @@ int run_gui() {
 
     Shared shared;
     shared.auto_usb = settings.auto_usb;
+    shared.pair_uri = pairing_uri(settings.key, get_local_hostname());
     HostServer server;
     Panel panel(shared, server, settings, fonts);
     std::jthread watcher([&] { watcher_loop(shared); });
     std::jthread tasks([&] { task_loop(shared); });
     std::jthread preview([&] { preview_loop(shared); });
+    std::jthread updates;
+    if (settings.check_updates) {
+        updates = std::jthread([&] {
+            if (const auto version = check_for_update()) {
+                std::lock_guard lock(shared.mtx);
+                shared.update_version = *version;
+            }
+        });
+    }
     struct SharedQuitGuard {
         Shared& sh;
         ~SharedQuitGuard() {
@@ -2262,6 +2489,7 @@ int run_gui() {
     watcher.join();
     preview.join();
     tasks.join(); // a running install/setup finishes first (bounded by its own timeout)
+    if (updates.joinable()) updates.join(); // bounded by the request timeouts
 
     panel.release_gpu();
     ImGui_ImplDX11_Shutdown();

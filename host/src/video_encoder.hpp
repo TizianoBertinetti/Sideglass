@@ -39,6 +39,9 @@ public:
     [[nodiscard]] virtual bool wants_bgra() const noexcept { return false; }
     [[nodiscard]] virtual VideoCodec codec() const noexcept { return VideoCodec::H264; }
 
+    // True only if the moving intra stripe is really configured (the app relies on it after a loss).
+    [[nodiscard]] virtual bool intra_refresh_active() const noexcept { return false; }
+
     // Changes the target bitrate on the fly (adaptive bitrate). Returns false if unsupported.
     virtual bool set_bitrate(uint32_t /*bps*/) { return false; }
 };

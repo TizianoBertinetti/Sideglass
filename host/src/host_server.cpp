@@ -5,6 +5,7 @@
 #include "dxgi_capture.hpp"
 #include "net_raii.hpp"
 #include "app_paths.hpp"
+#include "logic.hpp"
 
 #include <objbase.h>
 #include <mmsystem.h>
@@ -496,6 +497,21 @@ uint32_t parse_bitrate(std::string_view text) {
     return static_cast<uint32_t>(std::stoul(std::string(text)));
 }
 
+std::string handshake_alert(HandshakeResult result, std::string_view ip, uint16_t client_version) {
+    switch (result) {
+        case HandshakeResult::OldApp:
+            return "La app de la tablet es de una versión anterior: actualizala desde la sección Tablet "
+                   "o instalá el APK de esta versión.";
+        case HandshakeResult::VersionMismatch:
+            return std::format("La app de la tablet usa el protocolo {} y este programa el {}: instalá la "
+                               "misma versión de SideGlass en los dos.", client_version, kProtocolVersion);
+        case HandshakeResult::Rejected:
+            return std::format("Rechacé una conexión de {}: esa tablet no está emparejada con esta PC.", ip);
+        default:
+            return {};
+    }
+}
+
 int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const std::string& dump_path) {
     const auto selected = pick_best_display(enumerate_displays(), cfg.requested_display);
     if (!selected) {
@@ -580,9 +596,35 @@ struct StatsSink {
     }
 };
 
+// A client that passed the handshake: only these reach serve_client().
+struct PairedClient {
+    twinscreen::UniqueSocket socket;
+    sockaddr_in addr{};
+    twinscreen::SessionKeys keys;
+};
+
+constexpr auto kHandshakeTimeout = std::chrono::seconds(4);
+constexpr size_t kMaxControlPacket = 64 * 1024;
+constexpr int kMaxHandshakes = 8;
+constexpr int kMaxHandshakesPerIp = 4;
+constexpr char kNoDisplayAlert[] =
+    "No hay monitor virtual, así que no se transmite ninguna pantalla: configurá Windows y extendé el "
+    "escritorio, o elegí en «Pantalla a capturar» cuál querés transmitir.";
+
+void raise_alert(StatsSink& sink, const std::string& alert) {
+    bool repeated = false;
+    sink.update([&](LiveStats& ls) {
+        repeated = ls.alert == alert;
+        ls.alert = alert;
+        ++ls.alert_id;
+    });
+    if (!repeated) std::cerr << "[host] " << alert << "\n";
+}
+
 void serve_client(
     twinscreen::UniqueSocket client,
     const sockaddr_in& client_addr,
+    const twinscreen::SessionKeys& keys,
     const HostConfig& cfg,
     const twinscreen::DisplayInfo& display,
     std::stop_token st,
@@ -613,7 +655,13 @@ void serve_client(
         ~DisplayAwake() { SetThreadExecutionState(ES_CONTINUOUS); }
     } display_awake;
 
-    // 1. Read ClientHello (UDP port for Wi-Fi + decoder limits). Old clients may not send it.
+    twinscreen::SecureChannel channel;
+    if (!channel.init(keys.tcp_h2c, keys.tcp_c2h)) {
+        std::cerr << "[host] No se pudo iniciar el cifrado (BCrypt)\n";
+        return;
+    }
+
+    // 1. Read ClientHello (UDP port for Wi-Fi + decoder limits), the first encrypted record.
     twinscreen::ClientHello hello{};
     {
         bool got_readable = false;
@@ -632,25 +680,14 @@ void serve_client(
                 return;
             }
         }
-        if (st.stop_requested()) return;
-        if (got_readable) {
-            std::array<uint8_t, twinscreen::kHeaderSize> hello_hdr{};
-            if (!twinscreen::recv_all(client.get(), hello_hdr) ||
-                std::memcmp(hello_hdr.data(), twinscreen::kMagic.data(), twinscreen::kMagic.size()) != 0) {
-                return;
-            }
-            const auto ptype = static_cast<twinscreen::PacketType>(hello_hdr[4]);
-            const uint32_t plen = twinscreen::read_be32(hello_hdr.data() + 8);
-            if (plen > 1024) {
-                return;
-            }
-            std::vector<uint8_t> hpayload(plen);
-            if ((plen > 0 && !twinscreen::recv_all(client.get(), hpayload)) ||
-                ptype != twinscreen::PacketType::ClientHello) {
-                return;
-            }
-            hello = twinscreen::decode_client_hello(hpayload);
+        if (st.stop_requested() || !got_readable) return;
+        std::vector<uint8_t> packet;
+        twinscreen::PacketView view;
+        if (!channel.recv(client.get(), packet, 1024) || !twinscreen::parse_packet(packet, view) ||
+            view.type != twinscreen::PacketType::ClientHello) {
+            return;
         }
+        hello = twinscreen::decode_client_hello(view.payload);
     }
     std::cout << std::format("[host] ClientHello: udp_port={} decoder max {}x{} ({} MB/frame) screen {}x{} mm\n",
                              hello.udp_port, hello.max_width, hello.max_height, hello.max_blocks_per_frame,
@@ -661,6 +698,7 @@ void serve_client(
     twinscreen::UniqueSocket udp_sock;
     sockaddr_in udp_dest{};
     QosFlowGuard qos_guard;
+    twinscreen::UdpSealer udp_sealer;
     const bool loopback = client_addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
     if (hello.udp_port > 0 && !loopback) {
         twinscreen::UniqueSocket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
@@ -673,7 +711,7 @@ void serve_client(
             udp_dest.sin_port = htons(hello.udp_port);
             qos_guard.attach(s.get(), udp_dest);
             udp_sock = std::move(s);
-            use_udp = true;
+            use_udp = udp_sealer.init(keys.udp_h2c);
         }
     }
     std::cout << std::format("[host] Video transport: {}\n", use_udp ? "UDP (Wi-Fi)" : "TCP (USB/LAN)");
@@ -704,6 +742,9 @@ void serve_client(
             ls.height = pipeline.height;
             ls.screen_w_mm = hello.screen_w_mm;
             ls.screen_h_mm = hello.screen_h_mm;
+            ls.decoder_max_w = hello.max_width;
+            ls.decoder_max_h = hello.max_height;
+            ls.decoder_max_blocks = hello.max_blocks_per_frame;
             ls.encoder = enc_name;
             ls.display = std::format("{} {}x{}", display.device_name, display.width, display.height);
             ls.target_bps = start_bitrate;
@@ -715,15 +756,13 @@ void serve_client(
         .width = pipeline.width,
         .height = pipeline.height,
         .fps = cfg.fps,
-        .flags = static_cast<uint16_t>(
-            (use_udp ? twinscreen::kConfigFlagIntraRefresh : 0) |
-            (pipeline.encoder->codec() == twinscreen::VideoCodec::Hevc ? twinscreen::kConfigFlagHevc : 0)),
+        .flags = twinscreen::config_flags(use_udp && pipeline.encoder->intra_refresh_active(),
+                                          pipeline.encoder->codec() == twinscreen::VideoCodec::Hevc),
     };
     const auto cfg_payload = twinscreen::encode_config(stream_cfg);
     const auto cfg_header = twinscreen::encode_header(
         twinscreen::PacketType::Config, static_cast<uint32_t>(cfg_payload.size()));
-    if (!twinscreen::send_all(client.get(), cfg_header) ||
-        !twinscreen::send_all(client.get(), cfg_payload)) {
+    if (!channel.send(client.get(), cfg_header, cfg_payload)) {
         std::cerr << "[host] Failed to send config packet\n";
         return;
     }
@@ -849,8 +888,7 @@ void serve_client(
     });
 
     control_thread = std::thread([&]() {
-        std::array<uint8_t, twinscreen::kHeaderSize> hdr{};
-        std::vector<uint8_t> payload_buf;
+        std::vector<uint8_t> record;
         while (!st.stop_requested() && !send_queue.failed.load(std::memory_order_acquire)) {
             fd_set rfds;
             FD_ZERO(&rfds);
@@ -861,15 +899,14 @@ void serve_client(
             if (sel == 0) continue;
             if (sel < 0) break;
 
-            if (!twinscreen::recv_all(client.get(), hdr) ||
-                std::memcmp(hdr.data(), twinscreen::kMagic.data(), twinscreen::kMagic.size()) != 0) {
+            // A forged, repeated or altered record ends the session.
+            twinscreen::PacketView view;
+            if (!channel.recv(client.get(), record, kMaxControlPacket) || !twinscreen::parse_packet(record, view)) {
                 break;
             }
-            const auto ptype = static_cast<twinscreen::PacketType>(hdr[4]);
-            const uint32_t plen = twinscreen::read_be32(hdr.data() + 8);
-            if (plen > 64 * 1024) break;
-            payload_buf.resize(plen);
-            if (plen > 0 && !twinscreen::recv_all(client.get(), payload_buf)) break;
+            const auto ptype = view.type;
+            const auto payload_buf = view.payload;
+            const size_t plen = payload_buf.size();
 
             ctl_rx.fetch_add(1, std::memory_order_relaxed);
             last_ctl_rx_ms.store(
@@ -897,6 +934,13 @@ void serve_client(
         int consecutive_udp_errors = 0;
         std::vector<uint8_t> dgram(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload);
         std::array<uint8_t, twinscreen::kUdpMaxPayload> parity_buf{};
+        std::vector<uint8_t> wire(dgram.size() + twinscreen::kUdpOverhead);
+        auto send_datagram = [&](size_t len) {
+            const size_t sealed = udp_sealer.seal(std::span<const uint8_t>(dgram.data(), len), wire.data());
+            if (sealed == 0) return SOCKET_ERROR;
+            return sendto(udp_sock.get(), reinterpret_cast<const char*>(wire.data()), static_cast<int>(sealed), 0,
+                          reinterpret_cast<const sockaddr*>(&udp_dest), sizeof(udp_dest));
+        };
 
         UdpPacer pacer;
 
@@ -922,7 +966,7 @@ void serve_client(
                     for (size_t b = 0; b < chunk_len; ++b) {
                         parity_buf[b] ^= src[b];
                     }
-                    unpaced_bytes += twinscreen::kUdpHeaderSize + chunk_len + 28;
+                    unpaced_bytes += twinscreen::kUdpHeaderSize + chunk_len + twinscreen::kUdpOverhead + 28;
                     if ((frag_idx & 1) == 0 || frag_idx + 1 == frag_count) {
                         pacer.wait_and_account(unpaced_bytes);
                         unpaced_bytes = 0;
@@ -931,10 +975,7 @@ void serve_client(
                         pkt.flags, frame_id, frag_idx, frag_count, frame_size, host_us());
                     std::memcpy(dgram.data(), uhdr.data(), twinscreen::kUdpHeaderSize);
                     std::memcpy(dgram.data() + twinscreen::kUdpHeaderSize, src, chunk_len);
-                    const int sent = sendto(
-                        udp_sock.get(), reinterpret_cast<const char*>(dgram.data()),
-                        static_cast<int>(twinscreen::kUdpHeaderSize + chunk_len), 0,
-                        reinterpret_cast<const sockaddr*>(&udp_dest), sizeof(udp_dest));
+                    const int sent = send_datagram(twinscreen::kUdpHeaderSize + chunk_len);
                     if (sent == SOCKET_ERROR) {
                         const int werr = WSAGetLastError();
                         if ((werr == WSAENETUNREACH || werr == WSAENETDOWN || werr == WSAEHOSTUNREACH) &&
@@ -948,26 +989,22 @@ void serve_client(
 
                     ++in_group;
                     if (in_group == twinscreen::kFecGroupSize || frag_idx + 1 == frag_count) {
-                        pacer.wait_and_account(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload + 28);
+                        pacer.wait_and_account(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload +
+                                               twinscreen::kUdpOverhead + 28);
                         const auto phdr = twinscreen::encode_udp_header(
                             static_cast<uint8_t>(pkt.flags | twinscreen::kFrameFlagFecParity),
                             frame_id, group_idx, frag_count, frame_size, host_us());
                         std::memcpy(dgram.data(), phdr.data(), twinscreen::kUdpHeaderSize);
                         std::memcpy(dgram.data() + twinscreen::kUdpHeaderSize, parity_buf.data(),
                                     twinscreen::kUdpMaxPayload);
-                        sendto(udp_sock.get(), reinterpret_cast<const char*>(dgram.data()),
-                               static_cast<int>(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload), 0,
-                               reinterpret_cast<const sockaddr*>(&udp_dest), sizeof(udp_dest));
+                        send_datagram(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload);
                         parity_buf.fill(0);
                         in_group = 0;
                         ++group_idx;
                     }
                 }
             } else {
-                ok = twinscreen::send_all(client.get(), pkt.header);
-                if (ok && !pkt.payload.empty()) {
-                    ok = twinscreen::send_all(client.get(), pkt.payload);
-                }
+                ok = channel.send(client.get(), pkt.header, pkt.payload);
             }
 
             if (pkt.is_video) {
@@ -1011,6 +1048,7 @@ void serve_client(
     auto last_tcp_send = start_time;
     auto last_idr = start_time - std::chrono::seconds(10);
 
+    twinscreen::keep_previous_log(app_data_dir() / "stats.log");
     std::ofstream stats_log(app_data_dir() / "stats.log", std::ios::trunc);
     stats_log << std::format("encoder={} {}x{} @ {}fps {:.1f}Mbps transport={}\n",
                              pipeline.encoder->name(), pipeline.width, pipeline.height, cfg.fps,
@@ -1264,8 +1302,13 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
         err = "No se encontro la pantalla elegida.";
         return false;
     }
-    if (!selected->is_virtual && !cfg.requested_display.has_value()) {
-        std::cout << "[host] WARNING: no virtual display found; streaming a physical monitor (mirror).\n";
+    if (std::all_of(cfg.key.begin(), cfg.key.end(), [](uint8_t b) { return b == 0; })) {
+        err = "Falta la clave de emparejamiento.";
+        return false;
+    }
+    const bool may_stream = selected->is_virtual || cfg.requested_display.has_value();
+    if (!may_stream) {
+        std::cout << "[host] " << kNoDisplayAlert << "\n";
     }
 
     UniqueSocket server(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -1281,10 +1324,10 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
     bind_addr.sin_port = htons(cfg.port);
     bind_addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(server.get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
-        err = std::format("El puerto TCP {} esta ocupado (otro TwinScreen abierto?).", cfg.port);
+        err = std::format("El puerto TCP {} está ocupado (¿otro SideGlass o TwinScreen abierto?).", cfg.port);
         return false;
     }
-    if (listen(server.get(), 1) != 0) {
+    if (listen(server.get(), 4) != 0) {
         err = "listen() fallo.";
         return false;
     }
@@ -1294,7 +1337,9 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
         impl_->cfg = cfg;
         impl_->stats = LiveStats{};
         impl_->stats.state = LiveStats::State::Waiting;
-        impl_->stats.display = std::format("{} {}x{}", selected->device_name, selected->width, selected->height);
+        if (may_stream) {
+            impl_->stats.display = std::format("{} {}x{}", selected->device_name, selected->width, selected->height);
+        }
     }
     const uint16_t adv_w = cfg.width ? cfg.width : selected->width;
     const uint16_t adv_h = cfg.height ? cfg.height : selected->height;
@@ -1318,13 +1363,70 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
         .width = adv_w,
         .height = adv_h,
         .fps = start_cfg.fps,
+        .key_id = twinscreen::hex(twinscreen::key_id(start_cfg.key)),
     });
     std::cout << std::format(
-        "[host] TwinScreen Host listening on TCP :{} ({}x{} @ {}fps, max {:.1f} Mbps). Waiting for the tablet...\n",
+        "[host] SideGlass listening on TCP :{} ({}x{} @ {}fps, max {:.1f} Mbps). Waiting for the tablet...\n",
         start_cfg.port, adv_w, adv_h, start_cfg.fps, start_cfg.bitrate_bps / 1e6);
 
     StatsSink sink{mtx, stats};
+
+    // Handshakes run on their own short-lived threads, so an unpaired device that connects and stays
+    // silent cannot block the paired tablet. Only authenticated clients reach the session thread.
+    std::mutex ready_mtx;
+    std::condition_variable_any ready_cv;
+    std::optional<PairedClient> ready;
+
+    std::jthread session_thread([&](std::stop_token session_st) {
+        ComGuard session_com;
+        while (!session_st.stop_requested()) {
+            PairedClient paired;
+            {
+                std::unique_lock lock(ready_mtx);
+                if (!ready_cv.wait(lock, session_st, [&] { return ready.has_value(); })) break;
+                paired = std::move(*ready);
+                ready.reset();
+            }
+            // The configuration may have changed (GUI) and displays may have been added or re-arranged
+            // since start-up (e.g. the virtual monitor was just extended): resolve both per session.
+            HostConfig session_cfg;
+            {
+                std::lock_guard lock(mtx);
+                session_cfg = cfg;
+            }
+            const auto now_sel = pick_best_display(enumerate_displays(), session_cfg.requested_display);
+            if (!now_sel) {
+                std::cerr << "[host] Display not found; closing the session.\n";
+                continue;
+            }
+            // Un monitor físico solo se transmite si el usuario lo eligió.
+            if (!now_sel->is_virtual && !session_cfg.requested_display.has_value()) {
+                raise_alert(sink, kNoDisplayAlert);
+                continue;
+            }
+            session_cfg.selected_display_index = now_sel->index;
+            ensure_sdr_if_virtual(*now_sel, session_cfg);
+            std::cout << std::format("[host] Streaming display [{}] {} {}x{}{}\n", now_sel->index,
+                                     now_sel->device_name, now_sel->width, now_sel->height,
+                                     now_sel->is_virtual ? " [VIRTUAL]" : "");
+            try {
+                serve_client(std::move(paired.socket), paired.addr, paired.keys, session_cfg, *now_sel, st, sink);
+            } catch (const std::exception& ex) {
+                std::cerr << "[host] Session error: " << ex.what() << "\n";
+            }
+            sink.update([](LiveStats& ls) { ls.state = LiveStats::State::Waiting; });
+        }
+    });
+
+    struct Handshake {
+        uint32_t ip = 0;
+        std::shared_ptr<std::atomic<bool>> done;
+        std::jthread thread;
+    };
+    std::vector<Handshake> handshakes;
+
     while (!st.stop_requested()) {
+        std::erase_if(handshakes, [](const Handshake& h) { return h.done->load(); });
         fd_set read_fds;
         FD_ZERO(&read_fds);
         FD_SET(server.get(), &read_fds);
@@ -1339,34 +1441,51 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
         if (!client) {
             continue;
         }
-        char ip_buf[INET_ADDRSTRLEN]{};
-        inet_ntop(AF_INET, &client_addr.sin_addr, ip_buf, sizeof(ip_buf));
-        std::cout << std::format("[host] Client connected from {}:{}\n", ip_buf, ntohs(client_addr.sin_port));
-
-        // The configuration may have changed (GUI) and displays may have been added or re-arranged
-        // since start-up (e.g. the virtual monitor was just extended): resolve both per session.
-        HostConfig session_cfg;
+        const uint32_t ip = client_addr.sin_addr.s_addr;
+        if (std::count_if(handshakes.begin(), handshakes.end(),
+                          [ip](const Handshake& h) { return h.ip == ip; }) >= kMaxHandshakesPerIp) {
+            continue; // closes the socket
+        }
+        // Full: drop a pending one instead of the newcomer, which may be the paired tablet.
+        if (handshakes.size() >= kMaxHandshakes) {
+            std::vector<uint32_t> pending;
+            for (const auto& h : handshakes) pending.push_back(h.ip);
+            // erase() cancels and joins that thread.
+            handshakes.erase(handshakes.begin() + static_cast<std::ptrdiff_t>(handshake_to_drop(pending)));
+        }
+        Key key;
         {
             std::lock_guard lock(mtx);
-            session_cfg = cfg;
+            key = cfg.key;
         }
-        const auto now_sel = pick_best_display(enumerate_displays(), session_cfg.requested_display);
-        if (!now_sel) {
-            std::cerr << "[host] Display not found; closing the session.\n";
-            continue;
-        }
-        session_cfg.selected_display_index = now_sel->index;
-        ensure_sdr_if_virtual(*now_sel, session_cfg);
-        std::cout << std::format("[host] Streaming display [{}] {} {}x{}{}\n", now_sel->index,
-                                 now_sel->device_name, now_sel->width, now_sel->height,
-                                 now_sel->is_virtual ? " [VIRTUAL]" : "");
-        try {
-            serve_client(std::move(client), client_addr, session_cfg, *now_sel, st, sink);
-        } catch (const std::exception& ex) {
-            std::cerr << "[host] Session error: " << ex.what() << "\n";
-        }
-        sink.update([](LiveStats& ls) { ls.state = LiveStats::State::Waiting; });
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        handshakes.push_back(Handshake{ip, done, std::jthread(
+            [&, done, key, client_addr, sock = std::move(client)](std::stop_token cancel) mutable {
+                char ip_buf[INET_ADDRSTRLEN]{};
+                inet_ntop(AF_INET, &client_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                PairedClient paired;
+                uint16_t version = 0;
+                const auto result = twinscreen::server_handshake(sock.get(), key, kHandshakeTimeout,
+                                                                 paired.keys, &version, cancel);
+                if (result == twinscreen::HandshakeResult::Ok) {
+                    std::cout << std::format("[host] Paired tablet connected from {}\n", ip_buf);
+                    paired.socket = std::move(sock);
+                    paired.addr = client_addr;
+                    {
+                        std::lock_guard lock(ready_mtx);
+                        ready = std::move(paired);
+                    }
+                    ready_cv.notify_all();
+                } else {
+                    const std::string alert = twinscreen::handshake_alert(result, ip_buf, version);
+                    if (!alert.empty()) raise_alert(sink, alert);
+                }
+                done->store(true);
+            })});
     }
+    handshakes.clear(); // joins them: each one ends within its own deadline
+    session_thread.request_stop();
+    session_thread.join();
     std::cout << "[host] Server stopped.\n";
 }
 

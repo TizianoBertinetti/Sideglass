@@ -1,6 +1,7 @@
 package com.twinscreen.app.data.discovery
 
 import android.util.Log
+import com.twinscreen.app.data.security.Secure
 import com.twinscreen.app.domain.model.HostEndpoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -56,9 +57,14 @@ class UdpDiscoveryClient(
 
                 // 3. Paced subnet prober (avoids Android kernel ARP table overflow)
                 launch(Dispatchers.IO) {
-                    val pingBytes = "TWINSCREEN_PING".toByteArray(Charsets.UTF_8)
+                    val pingBytes = "SIDEGLASS_PING".toByteArray(Charsets.UTF_8)
+                    val startMs = System.currentTimeMillis()
+                    var lastSweepMs = 0L
                     while (isActive) {
-                        sendPacedSubnetProbes(probeSocket, pingBytes)
+                        val now = System.currentTimeMillis()
+                        val sweep = shouldSweep(now - startMs, now - lastSweepMs, hosts.isNotEmpty())
+                        if (sweep) lastSweepMs = now
+                        sendProbes(probeSocket, pingBytes, sweep)
                         delay(4000L)
                     }
                 }
@@ -112,7 +118,7 @@ class UdpDiscoveryClient(
         }
     }
 
-    private suspend fun sendPacedSubnetProbes(socket: DatagramSocket, payload: ByteArray) {
+    private suspend fun sendProbes(socket: DatagramSocket, payload: ByteArray, sweep: Boolean) {
         val localIp = findLocalWifiIpv4() ?: return
         val bytes = localIp.address
         if (bytes.size != 4) return
@@ -127,6 +133,7 @@ class UdpDiscoveryClient(
             socket.send(DatagramPacket(payload, payload.size, bcast, port))
         }
 
+        if (!sweep) return
         // Then scan 1..254 in small paced batches so Android ARP table never overflows
         for (hostOctet in 1..254) {
             if (!currentCoroutineContext().isActive) return
@@ -161,18 +168,32 @@ class UdpDiscoveryClient(
             fallback
         }.getOrNull()
     }
+}
 
-    private fun parseBeacon(text: String, ip: String): HostEndpoint? {
-        val parts = text.split('|')
-        if (parts.size != 6 || parts[0] != "TWINSCREEN") return null
-        return HostEndpoint(
-            hostname = parts[1],
-            ip = ip,
-            port = parts[2].toIntOrNull() ?: 55101,
-            width = parts[3].toIntOrNull() ?: 1920,
-            height = parts[4].toIntOrNull() ?: 1200,
-            fps = parts[5].toIntOrNull() ?: 60,
-            lastSeenMs = System.currentTimeMillis(),
-        )
-    }
+/**
+ * The beacon and the subnet broadcast find the PC on normal networks. Probing all 254 addresses (some
+ * networks drop broadcasts) is left for when nothing showed up, and only every 30 s: it can trip
+ * alarms on office networks and uses battery.
+ */
+internal fun shouldSweep(sinceStartMs: Long, sinceLastSweepMs: Long, foundAny: Boolean): Boolean =
+    !foundAny && sinceStartMs >= 6_000 && sinceLastSweepMs >= 30_000
+
+/** `SIDEGLASS|2|name|port|w|h|fps|keyId`; `TWINSCREEN|...` is a PC with the old version. */
+internal fun parseBeacon(text: String, ip: String): HostEndpoint? {
+    val parts = text.split('|')
+    val current = parts.size == 8 && parts[0] == "SIDEGLASS"
+    val old = parts.size == 6 && parts[0] == "TWINSCREEN"
+    if (!current && !old) return null
+    val at = if (current) 2 else 1
+    return HostEndpoint(
+        hostname = parts[at],
+        ip = ip,
+        port = parts[at + 1].toIntOrNull() ?: 55101,
+        width = parts[at + 2].toIntOrNull() ?: 1920,
+        height = parts[at + 3].toIntOrNull() ?: 1200,
+        fps = parts[at + 4].toIntOrNull() ?: 60,
+        lastSeenMs = System.currentTimeMillis(),
+        keyId = if (current) parts[7] else "",
+        compatible = current && parts[1] == Secure.PROTOCOL_VERSION.toString(),
+    )
 }

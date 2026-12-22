@@ -40,6 +40,24 @@ inline constexpr uint16_t kConfigFlagIntraRefresh = 0x0001;
 inline constexpr uint16_t kConfigFlagHevc = 0x0002;
 inline constexpr uint16_t kClientFlagHevc = 0x0002;
 
+// A decrypted TCP record holds exactly one packet: 12-byte header + payload.
+struct PacketView {
+    PacketType type{};
+    std::span<const uint8_t> payload;
+};
+
+[[nodiscard]] inline bool parse_packet(std::span<const uint8_t> record, PacketView& out) noexcept {
+    if (record.size() < kHeaderSize || std::memcmp(record.data(), kMagic.data(), kMagic.size()) != 0) {
+        return false;
+    }
+    const uint32_t len = (static_cast<uint32_t>(record[8]) << 24) | (static_cast<uint32_t>(record[9]) << 16) |
+                         (static_cast<uint32_t>(record[10]) << 8) | record[11];
+    if (len != record.size() - kHeaderSize) return false;
+    out.type = static_cast<PacketType>(record[4]);
+    out.payload = record.subspan(kHeaderSize);
+    return true;
+}
+
 struct Feedback {
     uint16_t queue_delay_ms = 0;
     uint16_t lost_frames = 0;

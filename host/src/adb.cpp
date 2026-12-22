@@ -2,6 +2,7 @@
 
 #include "app_paths.hpp"
 
+#include <algorithm>
 #include <format>
 #include <sstream>
 
@@ -19,7 +20,7 @@ std::string trim(std::string s) {
 std::optional<std::filesystem::path> Adb::find() {
     std::error_code ec;
     const auto dir = exe_path().parent_path();
-    for (const auto& p : {dir / L"adb" / L"adb.exe", dir / L"adb.exe", dir / L"platform-tools" / L"adb.exe"}) {
+    for (const auto& p : {dir / L"adb" / L"adb.exe", dir / L"platform-tools" / L"adb.exe"}) {
         if (std::filesystem::exists(p, ec)) return p;
     }
     wchar_t* local = nullptr;
@@ -37,16 +38,26 @@ std::optional<std::filesystem::path> Adb::find() {
             if (std::filesystem::exists(p, ec)) return p;
         }
     }
-    wchar_t found[MAX_PATH]{};
-    if (SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, found, nullptr) > 0) {
-        return std::filesystem::path(found);
+    // Only absolute PATH entries: SearchPathW would also look next to the exe and in the current folder.
+    wchar_t* path_var = nullptr;
+    if (_wdupenv_s(&path_var, &len, L"PATH") == 0 && path_var) {
+        std::wstring all = path_var;
+        free(path_var);
+        size_t start = 0;
+        while (start <= all.size()) {
+            const auto end = std::min(all.find(L';', start), all.size());
+            const std::filesystem::path entry = all.substr(start, end - start);
+            if (entry.is_absolute() && std::filesystem::exists(entry / L"adb.exe", ec)) return entry / L"adb.exe";
+            start = end + 1;
+        }
     }
     return std::nullopt;
 }
 
 Adb::Adb(std::filesystem::path exe) : exe_(std::move(exe)) {}
 
-ProcessResult Adb::run(const std::string& serial, const std::wstring& args, DWORD timeout_ms) {
+ProcessResult Adb::run(const std::string& serial, const std::wstring& args, DWORD timeout_ms,
+                       std::string_view input) {
     if (!server_started_) {
         // The adb server daemon outlives this call (run_process waits for the client to exit, not
         // for the pipe to close, so the daemon holding it does not block us).
@@ -54,7 +65,7 @@ ProcessResult Adb::run(const std::string& serial, const std::wstring& args, DWOR
         server_started_ = true;
     }
     std::wstring full = serial.empty() ? args : L"-s " + widen(serial) + L" " + args;
-    return run_process(exe_.wstring(), full, timeout_ms);
+    return run_process(exe_.wstring(), full, timeout_ms, input);
 }
 
 std::vector<AdbDevice> Adb::devices() {
@@ -109,6 +120,21 @@ bool Adb::launch_app(const std::string& serial, uint16_t port, std::string& err)
 bool Adb::app_installed(const std::string& serial) {
     const auto r = run(serial, L"shell pm list packages com.twinscreen.app");
     return r.ok() && r.output.find("package:com.twinscreen.app") != std::string::npos;
+}
+
+std::string Adb::app_version(const std::string& serial) {
+    const auto r = run(serial, L"shell dumpsys package com.twinscreen.app");
+    const auto at = r.output.find("versionName=");
+    if (!r.ok() || at == std::string::npos) return {};
+    const auto start = at + 12;
+    return trim(r.output.substr(start, r.output.find('\n', start) - start));
+}
+
+bool Adb::pair(const std::string& serial, const std::string& pairing_uri) {
+    const auto r = run(serial, L"shell -T content write --uri content://com.twinscreen.app.pairing/key", 15000,
+                       pairing_uri);
+    // `content` can exit with 0 after printing an exception.
+    return r.ok() && r.output.find("Error") == std::string::npos && r.output.find("Exception") == std::string::npos;
 }
 
 bool Adb::install(const std::string& serial, const std::filesystem::path& apk, std::string& out) {

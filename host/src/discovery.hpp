@@ -16,6 +16,7 @@ struct DiscoveryInfo {
     uint16_t width = 1664;
     uint16_t height = 1040;
     uint16_t fps = 60;
+    std::string key_id; // public id of the pairing key, so the app marks the PCs it knows
 };
 
 class DiscoveryBeacon {

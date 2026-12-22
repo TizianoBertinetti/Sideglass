@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.twinscreen.app.BuildConfig
 import com.twinscreen.app.domain.model.HostEndpoint
 import com.twinscreen.app.ui.theme.LocalSideglassColors
 import com.twinscreen.app.ui.theme.SgType
@@ -65,8 +66,12 @@ fun ConnectScreen(
     onManualPortChanged: (String) -> Unit,
     onConnectHost: (HostEndpoint) -> Unit,
     onConnectManual: () -> Unit,
+    onPairingCodeChanged: (String) -> Unit,
+    onPairCode: () -> Unit,
+    onScanQr: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val pairing: @Composable () -> Unit = { PairingSection(state, onPairingCodeChanged, onPairCode, onScanQr) }
     Surface(
         modifier = modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background,
@@ -117,6 +122,7 @@ fun ConnectScreen(
                             onConnectHost = onConnectHost,
                             onConnectManual = onConnectManual,
                         )
+                        pairing()
                     }
                 }
             } else {
@@ -141,6 +147,7 @@ fun ConnectScreen(
                         onConnectHost = onConnectHost,
                         onConnectManual = onConnectManual,
                     )
+                    pairing()
                 }
             }
         }
@@ -161,7 +168,7 @@ private fun BrandHeader() {
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-                text = "SEGUNDO MONITOR · USB O WI-FI",
+                text = "SEGUNDO MONITOR · USB O WI-FI · ${BuildConfig.VERSION_NAME}",
                 style = SgType.label,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -321,7 +328,7 @@ private fun Viewfinder(found: Int, modifier: Modifier = Modifier) {
             )
             Text(
                 text = if (searching) {
-                    "Abrí Sideglass en Windows. Por cable USB la conexión es automática."
+                    "Abrí SideGlass en Windows. Por cable USB la conexión es automática."
                 } else {
                     "Elegila en la lista para usar esta pantalla como monitor."
                 },
@@ -381,14 +388,18 @@ private fun ConnectionList(
             ConnectionRow(
                 index = i + 2,
                 title = host.hostname.uppercase(Locale.ROOT),
-                detail = "${host.ip}:${host.port} · ${host.width}×${host.height} @ ${host.fps} Hz",
+                detail = "${host.ip}:${host.port} · ${host.width}×${host.height} @ ${host.fps} Hz" + when {
+                    !host.compatible -> " · ACTUALIZAR SIDEGLASS EN LA PC"
+                    host.keyId !in state.pairedIds -> " · SIN EMPAREJAR"
+                    else -> ""
+                },
                 live = true,
                 onClick = { onConnectHost(host) },
             )
         }
         if (state.discoveredHosts.isEmpty()) {
             Text(
-                text = "Las PCs con Sideglass abierto en tu red Wi-Fi aparecen acá.",
+                text = "Las PCs con SideGlass abierto en tu red Wi-Fi aparecen acá.",
                 style = MaterialTheme.typography.bodySmall,
                 color = muted,
                 modifier = Modifier.padding(start = 44.dp, top = 14.dp, bottom = 14.dp),
@@ -485,6 +496,55 @@ private fun ConnectionList(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
+        }
+    }
+}
+
+/** Pairing with the PC: its QR, or the code it shows below the QR. */
+@Composable
+private fun PairingSection(
+    state: ConnectUiState,
+    onCodeChanged: (String) -> Unit,
+    onPairCode: () -> Unit,
+    onScanQr: () -> Unit,
+) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("EMPAREJAR", style = SgType.label, color = muted)
+        Text(
+            "Por Wi-Fi hace falta una vez por PC: en la PC, sección Tablet, mostrá el QR. Por USB es automático.",
+            style = MaterialTheme.typography.bodySmall,
+            color = muted,
+        )
+        Button(
+            onClick = onScanQr,
+            shape = RoundedCornerShape(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+        ) {
+            Text("ESCANEAR QR", style = SgType.label)
+        }
+        OutlinedTextField(
+            value = state.pairingCode,
+            onValueChange = onCodeChanged,
+            label = { Text("O escribí el código de la PC") },
+            textStyle = SgType.mono.copy(color = MaterialTheme.colorScheme.onBackground),
+            shape = RoundedCornerShape(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (state.pairingCode.isNotBlank()) {
+            Button(onClick = onPairCode, shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
+                Text("GUARDAR CÓDIGO", style = SgType.label)
+            }
+        }
+        state.pairingMessage?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         }
     }
 }

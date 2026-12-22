@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "TwinScreen"
+rootProject.name = "SideGlass"
 include(":app")

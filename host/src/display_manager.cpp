@@ -1,4 +1,5 @@
 #include "display_manager.hpp"
+#include "logic.hpp"
 
 #include <windows.h>
 #include <dxgi1_6.h>
@@ -6,7 +7,6 @@
 #include <setupapi.h>
 
 #include <algorithm>
-#include <cctype>
 #include <format>
 #include <iostream>
 #include <string_view>
@@ -25,24 +25,6 @@ std::string wide_to_utf8(std::wstring_view wstr) {
     WideCharToMultiByte(
         CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), out.data(), needed, nullptr, nullptr);
     return out;
-}
-
-std::string to_lower_ascii(std::string_view s) {
-    std::string out(s);
-    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
-}
-
-bool looks_virtual(std::string_view adapter, std::string_view monitor) {
-    const auto a = to_lower_ascii(adapter);
-    const auto m = to_lower_ascii(monitor);
-    auto has = [](const std::string& hay, std::string_view needle) {
-        return hay.find(needle) != std::string::npos;
-    };
-    return has(a, "virtual") || has(a, "vdd") || has(a, "idd") || has(a, "mtt") ||
-           has(m, "virtual") || has(m, "vdd") || has(m, "idd") || has(m, "mtt");
 }
 
 } // namespace
@@ -154,18 +136,14 @@ std::vector<DisplayInfo> enumerate_displays() {
 
             DISPLAY_DEVICEW dd{};
             dd.cb = sizeof(dd);
-            std::string monitor_id;
             if (EnumDisplayDevicesW(out_desc.DeviceName, 0, &dd, 0)) {
                 info.monitor_name = wide_to_utf8(dd.DeviceString);
-                monitor_id = wide_to_utf8(dd.DeviceID); // e.g. MONITOR\MTT1337\{...}
             }
 
-            // Virtual Display Driver (MTT) shows up as "Generic PnP Monitor" on the real GPU, so the
-            // friendly names are useless; its PnP hardware id (MTT1337) is the reliable marker.
-            const auto id_lower = to_lower_ascii(monitor_id);
-            info.is_virtual = looks_virtual(info.adapter_name, info.monitor_name) ||
-                              id_lower.find("mtt1337") != std::string::npos ||
-                              id_lower.find("vdd") != std::string::npos;
+            // Virtual Display Driver (MTT) shows up as "Generic PnP Monitor" on the real GPU, so names are
+            // useless; its PnP hardware id (MONITOR\MTT1337\{...}) is the marker. Only that one counts:
+            // it is streamed without asking, and other virtual adapters (Parsec, etc.) are not ours.
+            info.is_virtual = is_vdd_device_id(dd.DeviceID);
             if (!info.is_virtual) {
                 DISPLAY_DEVICEW di{};
                 di.cb = sizeof(di);

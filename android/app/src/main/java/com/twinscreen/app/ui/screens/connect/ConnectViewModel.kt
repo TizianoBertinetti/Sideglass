@@ -5,6 +5,8 @@ import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.twinscreen.app.data.discovery.UdpDiscoveryClient
+import com.twinscreen.app.data.security.PairingStore
+import com.twinscreen.app.data.security.Secure
 import com.twinscreen.app.domain.model.HostEndpoint
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +22,9 @@ data class ConnectUiState(
     val manualPort: String = "55101",
     val activeConnection: HostEndpoint? = null,
     val errorMessage: String? = null,
+    val pairedIds: Set<String> = emptySet(),
+    val pairingCode: String = "",
+    val pairingMessage: String? = null,
 )
 
 class ConnectViewModel(
@@ -28,6 +33,7 @@ class ConnectViewModel(
 
     private val discoveryClient = UdpDiscoveryClient()
     private val prefs = application.getSharedPreferences("twinscreen_prefs", Context.MODE_PRIVATE)
+    private val pairing = PairingStore(application)
     private var discoveryJob: Job? = null
     private var inForeground = true
 
@@ -35,6 +41,7 @@ class ConnectViewModel(
         ConnectUiState(
             manualIp = prefs.getString("last_manual_ip", "") ?: "",
             manualPort = prefs.getString("last_manual_port", "55101") ?: "55101",
+            pairedIds = pairing.pairedIds(),
         )
     )
     val state: StateFlow<ConnectUiState> = _state.asStateFlow()
@@ -46,6 +53,8 @@ class ConnectViewModel(
     fun setForeground(foreground: Boolean) {
         if (inForeground == foreground) return
         inForeground = foreground
+        // USB pairing happens while the app is in the background.
+        if (foreground) _state.update { it.copy(pairedIds = pairing.pairedIds()) }
         updateDiscovery()
     }
 
@@ -109,6 +118,35 @@ class ConnectViewModel(
                 port = port,
             )
         )
+    }
+
+    fun onPairingCodeChanged(code: String) {
+        _state.update { it.copy(pairingCode = code, pairingMessage = null) }
+    }
+
+    fun pairWithCode() = save(Secure.parsePairingCode(_state.value.pairingCode), "Código incorrecto: revisalo")
+
+    fun pairWithQr(text: String) =
+        save(Secure.parsePairingUri(text)?.first, "Ese QR no es de esta versión de SideGlass")
+
+    fun onPairingError(message: String) {
+        _state.update { it.copy(pairingMessage = message) }
+    }
+
+    private fun save(key: ByteArray?, invalid: String) {
+        val message = when {
+            key == null -> invalid
+            !pairing.save(key) -> "Android no pudo guardar la clave de forma segura"
+            else -> "PC emparejada: elegila en la lista"
+        }
+        _state.update {
+            it.copy(
+                pairedIds = pairing.pairedIds(),
+                pairingCode = if (key == null) it.pairingCode else "",
+                pairingMessage = message,
+                errorMessage = null,
+            )
+        }
     }
 
     fun disconnect(error: String? = null) {

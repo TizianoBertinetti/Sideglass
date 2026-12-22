@@ -1,5 +1,7 @@
 #pragma once
 
+#include "logic.hpp"
+
 #include <windows.h>
 
 #include <cstdlib>
@@ -8,17 +10,28 @@
 
 namespace twinscreen {
 
-// %LOCALAPPDATA%\TwinScreen: settings, logs and temporary files (the exe may live in a read-only folder).
-inline std::filesystem::path app_data_dir() {
+inline std::filesystem::path local_app_data() {
     std::filesystem::path dir;
     wchar_t* local = nullptr;
     size_t len = 0;
     if (_wdupenv_s(&local, &len, L"LOCALAPPDATA") == 0 && local) {
-        dir = std::filesystem::path(local) / L"TwinScreen";
+        dir = local;
         free(local);
     } else {
-        dir = std::filesystem::temp_directory_path() / L"TwinScreen";
+        dir = std::filesystem::temp_directory_path();
     }
+    return dir;
+}
+
+// Call once at start: brings the data of the old name (TwinScreen) along.
+inline void migrate_app_data() {
+    migrate_data_dir(local_app_data() / L"TwinScreen", local_app_data() / L"SideGlass");
+}
+
+// %LOCALAPPDATA%\SideGlass: settings, pairing key, logs and temporary files (the exe may live in a
+// read-only folder).
+inline std::filesystem::path app_data_dir() {
+    const auto dir = local_app_data() / L"SideGlass";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     return dir;

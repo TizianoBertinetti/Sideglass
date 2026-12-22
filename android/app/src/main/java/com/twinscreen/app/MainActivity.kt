@@ -19,6 +19,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.twinscreen.app.domain.model.HostEndpoint
 import com.twinscreen.app.ui.screens.connect.ConnectScreen
 import com.twinscreen.app.ui.screens.connect.ConnectViewModel
@@ -45,6 +48,16 @@ class MainActivity : ComponentActivity() {
         val port = intent?.getStringExtra("port")?.toIntOrNull() ?: 55101
         val label = if (host == "127.0.0.1") "USB" else host
         return HostEndpoint(hostname = label, ip = host, port = port)
+    }
+
+    /** Google code scanner: the camera runs inside Play services, so no camera permission. */
+    private fun scanPairingQr() {
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { vm.pairWithQr(it.rawValue.orEmpty()) }
+            .addOnFailureListener {
+                vm.onPairingError("No se pudo abrir el lector de QR (${it.message}): escribí el código")
+            }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -105,6 +118,9 @@ class MainActivity : ComponentActivity() {
                         onManualPortChanged = vm::onManualPortChanged,
                         onConnectHost = vm::connectToHost,
                         onConnectManual = vm::connectManual,
+                        onPairingCodeChanged = vm::onPairingCodeChanged,
+                        onPairCode = vm::pairWithCode,
+                        onScanQr = ::scanPairingQr,
                     )
                 }
             }

@@ -27,6 +27,7 @@ public:
     bool set_bitrate(uint32_t bps) override;
     [[nodiscard]] bool wants_bgra() const noexcept override { return input_format_ == amf::AMF_SURFACE_BGRA; }
     [[nodiscard]] VideoCodec codec() const noexcept override { return cfg_.codec; }
+    [[nodiscard]] bool intra_refresh_active() const noexcept override { return intra_refresh_active_; }
 
 private:
     EncoderConfig cfg_{};
@@ -39,6 +40,7 @@ private:
     // Frames submitted whose output we gave up waiting for: their outputs are still queued in
     // AMF and must be discarded, or every later call would return the previous frame.
     int late_outputs_ = 0;
+    bool intra_refresh_active_ = false;
 };
 
 } // namespace twinscreen

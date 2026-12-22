@@ -1,17 +1,26 @@
 #include "system_setup.hpp"
 
 #include "app_paths.hpp"
+#include "logic.hpp"
 #include "process_util.hpp"
+#include "secure.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
 #include <setupapi.h>
 #include <devguid.h>
+#include <initguid.h>
+#include <devpkey.h>
+#include <newdev.h>
+#include <netlistmgr.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cwctype>
 #include <format>
 #include <fstream>
+#include <iterator>
+#include <sstream>
 #include <thread>
 
 namespace twinscreen {
@@ -23,16 +32,23 @@ std::wstring lower(std::wstring s) {
     return s;
 }
 
+// Por identificador, no por nombre: Parsec y otros también se llaman "Virtual Display".
 bool is_vdd_adapter(const DISPLAY_DEVICEW& adapter) {
-    if (lower(adapter.DeviceString).find(L"virtual display") != std::wstring::npos) return true;
+    if (is_vdd_device_id(adapter.DeviceID)) return true;
     DISPLAY_DEVICEW mon{};
     mon.cb = sizeof(mon);
     for (DWORD m = 0; EnumDisplayDevicesW(adapter.DeviceName, m, &mon, 0); ++m) {
-        const auto id = lower(mon.DeviceID);
-        if (id.find(L"mtt1337") != std::wstring::npos || id.find(L"\\vdd") != std::wstring::npos) return true;
+        if (is_vdd_device_id(mon.DeviceID)) return true;
         mon.cb = sizeof(mon);
     }
     return false;
+}
+
+bool has_vdd_hardware_id(HDEVINFO set, SP_DEVINFO_DATA& dev) {
+    wchar_t ids[512]{};
+    return SetupDiGetDeviceRegistryPropertyW(set, &dev, SPDRP_HARDWAREID, nullptr, reinterpret_cast<PBYTE>(ids),
+                                             sizeof(ids) - 2 * sizeof(wchar_t), nullptr) &&
+           is_vdd_device_id(ids);
 }
 
 std::ofstream& setup_log() {
@@ -54,12 +70,7 @@ bool restart_vdd_device() {
     SP_DEVINFO_DATA dev{};
     dev.cbSize = sizeof(dev);
     for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &dev); ++i) {
-        wchar_t desc[256]{};
-        if (!SetupDiGetDeviceRegistryPropertyW(set, &dev, SPDRP_DEVICEDESC, nullptr,
-                                               reinterpret_cast<PBYTE>(desc), sizeof(desc), nullptr)) {
-            continue;
-        }
-        if (lower(desc).find(L"virtual display") == std::wstring::npos) continue;
+        if (!has_vdd_hardware_id(set, dev)) continue;
         SP_PROPCHANGE_PARAMS params{};
         params.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
         params.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
@@ -90,6 +101,333 @@ bool query_primary_rect(LONG& x, LONG& y, LONG& w, LONG& h) {
         }
     }
     return false;
+}
+
+// Driver firmado oficial (MIT) de github.com/VirtualDrivers/Virtual-Display-Driver, versión fija con
+// hash: el paquete de winget con el mismo nombre solo trae la app VDD Control, no el driver.
+constexpr wchar_t kVddUrl[] = L"https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/"
+                              L"26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip";
+constexpr char kVddSha256[] = "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066";
+constexpr wchar_t kVddHardwareId[] = L"Root\\MttVDD";
+constexpr wchar_t kVddSettings[] = L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
+// Lo que agregó SideGlass, para poder sacarlo. HKLM: solo lo escribe un administrador.
+constexpr wchar_t kMarkerKey[] = L"SOFTWARE\\SideGlass";
+
+struct Rule {
+    const wchar_t* name;
+    const wchar_t* proto;
+    int port;
+};
+constexpr Rule kRules[] = {{L"SideGlass Stream (TCP 55101)", L"TCP", 55101},
+                           {L"SideGlass Discovery (UDP 55100)", L"UDP", 55100}};
+constexpr const wchar_t* kOldRules[] = {L"TwinScreen Stream (TCP 55101)", L"TwinScreen Discovery (UDP 55100)"};
+
+// Ruta completa: el proceso elevado no puede buscar ejecutables en la carpeta del exe ni en el PATH.
+std::wstring system32(const wchar_t* name) {
+    wchar_t dir[MAX_PATH]{};
+    GetSystemDirectoryW(dir, MAX_PATH);
+    return std::wstring(dir) + L"\\" + name;
+}
+
+void set_marker_dword(const wchar_t* name, DWORD value) {
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, kMarkerKey, name, REG_DWORD, &value, sizeof(value));
+}
+
+DWORD marker_dword(const wchar_t* name) {
+    DWORD value = 0, size = sizeof(value);
+    RegGetValueW(HKEY_LOCAL_MACHINE, kMarkerKey, name, RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return value;
+}
+
+void set_marker_text(const wchar_t* name, const std::wstring& value) {
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, kMarkerKey, name, REG_SZ, value.c_str(),
+                    static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+}
+
+std::wstring marker_text(const wchar_t* name) {
+    wchar_t value[MAX_PATH]{};
+    DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kMarkerKey, name, RRF_RT_REG_SZ, nullptr, value, &size) != ERROR_SUCCESS) {
+        return {};
+    }
+    return value;
+}
+
+std::optional<std::string> read_file(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return std::nullopt;
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// Copia fechada antes de tocar un archivo que puede tener cambios del usuario. Vacío si no se pudo.
+std::filesystem::path back_up(const std::filesystem::path& path) {
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    auto backup = path;
+    backup += std::format(L".sideglass-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.bak", t.wYear, t.wMonth, t.wDay,
+                          t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    std::error_code ec;
+    std::filesystem::copy_file(path, backup, ec);
+    if (ec) return {};
+    slog("  Respaldo: " + narrow(backup.wstring()));
+    return backup;
+}
+
+bool write_file(const std::filesystem::path& path, const std::string& content) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    f.close();
+    return !f.fail();
+}
+
+// Escribe las resoluciones sin pisar una configuración ajena: respaldo y solo se agrega lo que falta.
+// Devuelve true si cambió el archivo.
+bool write_vdd_settings(int& failures) {
+    const auto ours = load_resource(kResVddSettings);
+    if (!ours) {
+        slog("  ERROR: el exe no trae vdd_settings.xml embebido.");
+        ++failures;
+        return false;
+    }
+    const std::string ours_text(ours->begin(), ours->end());
+    const std::filesystem::path path(kVddSettings);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    std::string content = ours_text;
+    const auto existing = read_file(path);
+    if (existing) {
+        const auto merged = merge_vdd_settings(*existing, ours_text);
+        if (!merged) {
+            slog("  Ya hay un vdd_settings.xml con las resoluciones (o con otro formato): no se toca.");
+            return false;
+        }
+        const auto backup = back_up(path);
+        if (backup.empty()) {
+            slog("  ERROR: no se pudo respaldar el vdd_settings.xml existente: no se modifica.");
+            ++failures;
+            return false;
+        }
+        if (marker_dword(L"SettingsCreated") == 0 && marker_text(L"SettingsBackup").empty()) {
+            set_marker_text(L"SettingsBackup", backup.wstring());
+        }
+        content = *merged;
+    }
+    if (!write_file(path, content)) {
+        slog("  ERROR: no se pudo escribir el archivo.");
+        ++failures;
+        return false;
+    }
+    if (!existing) set_marker_dword(L"SettingsCreated", 1);
+    return true;
+}
+
+// Instala el dispositivo raíz y su driver (lo mismo que hace "devcon install").
+bool install_root_driver(const std::filesystem::path& inf) {
+    HDEVINFO set = SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_DISPLAY, nullptr);
+    if (set == INVALID_HANDLE_VALUE) return false;
+    SP_DEVINFO_DATA dev{};
+    dev.cbSize = sizeof(dev);
+    wchar_t ids[64]{}; // lista doblemente terminada en cero
+    wcscpy_s(ids, kVddHardwareId);
+    const DWORD ids_size = static_cast<DWORD>((wcslen(ids) + 2) * sizeof(wchar_t));
+    bool ok = SetupDiCreateDeviceInfoW(set, L"Display", &GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DICD_GENERATE_ID, &dev) &&
+              SetupDiSetDeviceRegistryPropertyW(set, &dev, SPDRP_HARDWAREID, reinterpret_cast<const BYTE*>(ids), ids_size) &&
+              SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &dev);
+    if (!ok) {
+        slog(std::format("  ERROR: no se pudo crear el dispositivo virtual ({}).", GetLastError()));
+    } else {
+        BOOL reboot = FALSE;
+        ok = UpdateDriverForPlugAndPlayDevicesW(nullptr, kVddHardwareId, inf.c_str(), INSTALLFLAG_FORCE, &reboot) != FALSE;
+        if (!ok) {
+            slog(std::format("  ERROR: Windows no instaló el driver (0x{:08x}).", GetLastError()));
+            SetupDiCallClassInstaller(DIF_REMOVE, set, &dev); // no dejar un dispositivo sin driver
+        } else if (reboot) {
+            slog("  Windows pide reiniciar la PC para terminar.");
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return ok;
+}
+
+bool download_and_install_driver() {
+    wchar_t windir[MAX_PATH]{};
+    GetWindowsDirectoryW(windir, MAX_PATH);
+    std::array<uint8_t, 8> tag{};
+    if (!random_bytes(tag)) return false;
+    // Carpeta nueva creada por el proceso elevado: otro proceso del usuario no puede cambiar los archivos.
+    const auto dir = std::filesystem::path(windir) / L"Temp" / (L"SideGlass-" + widen(hex(tag)));
+    std::error_code ec;
+    if (!std::filesystem::create_directory(dir, ec)) {
+        slog("  ERROR: no se pudo crear la carpeta temporal.");
+        return false;
+    }
+    struct Cleanup {
+        const std::filesystem::path& dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{dir};
+
+    const auto zip = dir / L"vdd.zip";
+    const auto dl = run_process(system32(L"curl.exe"),
+                                std::format(L"-fsSL --proto =https --max-time 300 -o \"{}\" {}", zip.wstring(), kVddUrl),
+                                310'000);
+    const auto data = dl.ok() ? read_file(zip) : std::nullopt;
+    if (!data) {
+        slog("  ERROR: no se pudo descargar el driver (¿hay internet?). " + dl.output);
+        return false;
+    }
+    if (hex(sha256({reinterpret_cast<const uint8_t*>(data->data()), data->size()})) != kVddSha256) {
+        slog("  ERROR: el SHA-256 del archivo descargado no coincide: no se instala.");
+        return false;
+    }
+    const auto tar = run_process(system32(L"tar.exe"),
+                                 std::format(L"-xf \"{}\" -C \"{}\"", zip.wstring(), dir.wstring()), 60'000);
+    if (!tar.ok()) {
+        slog("  ERROR: no se pudo descomprimir el driver. " + tar.output);
+        return false;
+    }
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        if (lower(entry.path().filename().wstring()) == L"mttvdd.inf") {
+            slog("  Instalando (si Windows pregunta si confiás en el editor, tocá Instalar)...");
+            return install_root_driver(entry.path());
+        }
+    }
+    slog("  ERROR: el archivo descargado no trae MttVDD.inf.");
+    return false;
+}
+
+// Deshace write_vdd_settings() sin perder lo que el usuario haya cambiado después: nunca restaura el
+// respaldo viejo encima; borra el archivo creado solo si sigue igual, y de uno ajeno saca solo lo agregado.
+void undo_vdd_settings(int& failures) {
+    const bool created = marker_dword(L"SettingsCreated") != 0;
+    const auto original_path = marker_text(L"SettingsBackup");
+    if (!created && original_path.empty()) {
+        slog("  SideGlass no lo modificó: se deja.");
+        return;
+    }
+    const std::filesystem::path path(kVddSettings);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec) return;
+    const auto current = read_file(path);
+    const auto resource = load_resource(kResVddSettings);
+    if (!current || !resource) {
+        slog("  ERROR: no se pudo leer la configuración: no se toca.");
+        ++failures;
+        return;
+    }
+    const std::string ours(resource->begin(), resource->end());
+    if (created) {
+        if (*current != ours) {
+            slog("  El archivo cambió desde que lo creó SideGlass: se deja como está.");
+        } else if (!std::filesystem::remove(path, ec)) {
+            slog("  ERROR: no se pudo borrar el archivo.");
+            ++failures;
+        }
+        return;
+    }
+    const auto original = read_file(original_path);
+    if (!original) {
+        slog("  No está el respaldo original (" + narrow(original_path) + "): el archivo se deja como está.");
+        return;
+    }
+    const auto stripped = remove_added_resolutions(*current, ours, *original);
+    if (!stripped) {
+        slog("  No queda ninguna resolución agregada por SideGlass.");
+        return;
+    }
+    if (back_up(path).empty() || !write_file(path, *stripped)) {
+        slog("  ERROR: no se pudo respaldar o escribir el archivo.");
+        ++failures;
+        return;
+    }
+    slog("  Se quitaron las resoluciones que agregó SideGlass; el resto queda igual.");
+}
+
+// Un dispositivo ya creado (p. ej. deshabilitado) no aparece como pantalla: no hay que crear otro.
+bool vdd_device_exists() {
+    HDEVINFO set = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) return false;
+    SP_DEVINFO_DATA dev{};
+    dev.cbSize = sizeof(dev);
+    bool found = false;
+    for (DWORD i = 0; !found && SetupDiEnumDeviceInfo(set, i, &dev); ++i) {
+        found = has_vdd_hardware_id(set, dev);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
+}
+
+// Saca los dispositivos de Virtual Display Driver y devuelve sus paquetes (oemNN.inf).
+std::vector<std::wstring> remove_vdd_devices(int& failures) {
+    std::vector<std::wstring> infs;
+    HDEVINFO set = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, 0);
+    if (set == INVALID_HANDLE_VALUE) {
+        slog(std::format("  ERROR: no se pudo listar los adaptadores de pantalla ({}).", GetLastError()));
+        ++failures;
+        return infs;
+    }
+    SP_DEVINFO_DATA dev{};
+    dev.cbSize = sizeof(dev);
+    DWORD i = 0;
+    for (; SetupDiEnumDeviceInfo(set, i, &dev); ++i) {
+        if (!has_vdd_hardware_id(set, dev)) continue;
+        wchar_t inf[MAX_PATH]{};
+        DEVPROPTYPE type = 0;
+        if (SetupDiGetDevicePropertyW(set, &dev, &DEVPKEY_Device_DriverInfPath, &type, reinterpret_cast<PBYTE>(inf),
+                                      sizeof(inf) - sizeof(wchar_t), nullptr, 0) &&
+            lower(inf).starts_with(L"oem")) {
+            infs.emplace_back(inf);
+        }
+        if (!SetupDiCallClassInstaller(DIF_REMOVE, set, &dev)) {
+            slog(std::format("  ERROR: no se pudo quitar el dispositivo ({}).", GetLastError()));
+            ++failures;
+        }
+    }
+    if (const DWORD err = GetLastError(); err != ERROR_NO_MORE_ITEMS) {
+        slog(std::format("  ERROR: no se terminó de listar los adaptadores de pantalla ({}).", err));
+        ++failures;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return infs;
+}
+
+// Windows reutiliza los números oemNN.inf: antes de borrar uno anotado en un intento anterior se
+// comprueba que siga siendo el de Virtual Display Driver.
+bool inf_is_vdd(const std::wstring& inf) {
+    wchar_t windir[MAX_PATH]{};
+    GetWindowsDirectoryW(windir, MAX_PATH);
+    auto text = read_file(std::filesystem::path(windir) / L"INF" / inf);
+    if (!text) return false;
+    std::erase(*text, '\0'); // puede venir en UTF-16
+    for (auto& c : *text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text->find("mttvdd") != std::string::npos;
+}
+
+// Quita el driver que instaló SideGlass. Lo que falle queda anotado para reintentar.
+void uninstall_vdd_driver(int& failures) {
+    std::vector<std::wstring> infs;
+    std::wistringstream saved(marker_text(L"DriverPackages"));
+    for (std::wstring inf; saved >> inf;) {
+        if (inf_is_vdd(inf)) infs.push_back(inf);
+    }
+    const int before = failures;
+    for (const auto& inf : remove_vdd_devices(failures)) {
+        if (std::find(infs.begin(), infs.end(), inf) == infs.end()) infs.push_back(inf);
+    }
+    std::wstring pending;
+    for (const auto& inf : infs) {
+        const auto r = run_process(system32(L"pnputil.exe"), L"/delete-driver " + inf + L" /uninstall", 60'000);
+        const bool reboot = r.started && !r.timed_out && r.exit_code == ERROR_SUCCESS_REBOOT_REQUIRED;
+        if (r.ok() || reboot) continue;
+        slog("  ERROR: el paquete " + narrow(inf) + " quedó en el almacén de drivers.");
+        ++failures;
+        pending += inf + L" ";
+    }
+    set_marker_text(L"DriverPackages", pending);
+    if (failures == before) set_marker_dword(L"DriverInstalled", 0);
 }
 
 } // namespace
@@ -225,12 +563,30 @@ bool extend_displays(std::string& err) {
 }
 
 bool firewall_rules_present() {
-    const auto tcp = run_process(L"C:\\Windows\\System32\\netsh.exe",
-                                 L"advfirewall firewall show rule name=\"TwinScreen Stream (TCP 55101)\"", 8000);
-    if (!tcp.ok()) return false;
-    const auto udp = run_process(L"C:\\Windows\\System32\\netsh.exe",
-                                 L"advfirewall firewall show rule name=\"TwinScreen Discovery (UDP 55100)\"", 8000);
-    return udp.ok();
+    return std::all_of(std::begin(kRules), std::end(kRules), [](const Rule& rule) {
+        return run_process(system32(L"netsh.exe"),
+                           std::format(L"advfirewall firewall show rule name=\"{}\"", rule.name), 8000)
+            .ok();
+    });
+}
+
+bool public_network_warning() {
+    Microsoft::WRL::ComPtr<INetworkListManager> manager;
+    if (FAILED(CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&manager)))) return false;
+    Microsoft::WRL::ComPtr<IEnumNetworks> list;
+    if (FAILED(manager->GetNetworks(NLM_ENUM_NETWORK_CONNECTED, &list))) return false;
+    std::vector<NetworkInfo> nets;
+    for (;;) {
+        Microsoft::WRL::ComPtr<INetwork> net;
+        ULONG got = 0;
+        if (list->Next(1, &net, &got) != S_OK || got == 0) break;
+        NLM_NETWORK_CATEGORY category = NLM_NETWORK_CATEGORY_PRIVATE;
+        VARIANT_BOOL internet = VARIANT_FALSE;
+        if (FAILED(net->GetCategory(&category))) continue;
+        net->get_IsConnectedToInternet(&internet);
+        nets.push_back({category == NLM_NETWORK_CATEGORY_PUBLIC, internet == VARIANT_TRUE});
+    }
+    return should_warn_public_network(nets);
 }
 
 std::optional<std::vector<uint8_t>> load_resource(int id) {
@@ -247,14 +603,14 @@ bool has_resource(int id) {
     return FindResourceW(nullptr, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10)) != nullptr;
 }
 
-int run_elevated_setup() {
+int run_elevated(const wchar_t* argument) {
     const std::wstring exe = exe_path().wstring();
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     sei.lpVerb = L"runas";
     sei.lpFile = exe.c_str();
-    sei.lpParameters = L"--setup";
+    sei.lpParameters = argument;
     sei.nShow = SW_HIDE;
     if (!ShellExecuteExW(&sei)) {
         return GetLastError() == ERROR_CANCELLED ? -1 : -2;
@@ -262,7 +618,7 @@ int run_elevated_setup() {
     if (!sei.hProcess) {
         return -2;
     }
-    // Longer than winget's own 15 min limit inside perform_setup(), so we never report a failure
+    // Longer than the download + install limits inside perform_setup(), so we never report a failure
     // while the elevated setup is still running.
     const DWORD wait_rc = WaitForSingleObject(sei.hProcess, 20 * 60 * 1000);
     DWORD code = static_cast<DWORD>(-2);
@@ -274,61 +630,36 @@ int run_elevated_setup() {
 }
 
 int perform_setup() {
-    slog("=== TwinScreen setup (administrador) ===");
+    slog("=== SideGlass: configurar Windows (administrador) ===");
     int failures = 0;
 
-    // 1. Virtual Display Driver (MIT, github.com/VirtualDrivers/Virtual-Display-Driver).
-    if (!query_virtual_display().driver_present) {
-        slog("[1/4] Instalando Virtual Display Driver con winget...");
-        wchar_t winget[MAX_PATH]{};
-        if (SearchPathW(nullptr, L"winget.exe", nullptr, MAX_PATH, winget, nullptr) == 0) {
-            slog("  ERROR: winget no esta disponible. Instala 'Virtual Display Driver' manualmente.");
-            ++failures;
-        } else {
-            const auto r = run_process(winget,
-                L"install --id VirtualDrivers.Virtual-Display-Driver -e --silent "
-                L"--accept-package-agreements --accept-source-agreements --disable-interactivity",
-                15 * 60 * 1000);
-            slog(r.output);
-            if (!r.ok()) {
-                slog(std::format("  ERROR: winget termino con codigo {}.", r.exit_code));
-                ++failures;
-            }
+    // 1. Resoluciones, antes de instalar el driver para que las lea al arrancar.
+    slog("[1/4] Resoluciones del monitor virtual (C:\\VirtualDisplayDriver\\vdd_settings.xml)...");
+    const bool had_driver = query_virtual_display().driver_present;
+    const bool changed = write_vdd_settings(failures);
+
+    // 2. Virtual Display Driver.
+    if (had_driver) {
+        slog("[2/4] Virtual Display Driver ya instalado.");
+        if (changed && !restart_vdd_device()) {
+            slog("  Aviso: no se pudo reiniciar el driver; las resoluciones nuevas aparecen al reiniciar Windows.");
         }
+    } else if (vdd_device_exists()) {
+        slog("[2/4] Virtual Display Driver ya está en la PC pero no funciona: habilitalo en el Administrador "
+             "de dispositivos (Adaptadores de pantalla) o reiniciá la PC.");
     } else {
-        slog("[1/4] Virtual Display Driver ya instalado.");
+        slog("[2/4] Descargando e instalando Virtual Display Driver 26.12.3...");
+        if (download_and_install_driver()) set_marker_dword(L"DriverInstalled", 1);
+        else ++failures;
     }
 
-    // 2. Driver settings: tablet-friendly resolutions (1728x1080 fits the Snapdragon 680 decoder).
-    slog("[2/4] Escribiendo C:\\VirtualDisplayDriver\\vdd_settings.xml...");
-    if (const auto xml = load_resource(kResVddSettings)) {
-        std::error_code ec;
-        std::filesystem::create_directories(L"C:\\VirtualDisplayDriver", ec);
-        std::ofstream f(L"C:\\VirtualDisplayDriver\\vdd_settings.xml", std::ios::binary | std::ios::trunc);
-        f.write(reinterpret_cast<const char*>(xml->data()), static_cast<std::streamsize>(xml->size()));
-        if (!f) {
-            slog("  ERROR: no se pudo escribir el archivo.");
-            ++failures;
-        }
-    } else {
-        slog("  ERROR: el exe no trae vdd_settings.xml embebido.");
-        ++failures;
+    // 3. Firewall (redes privadas): stream TCP 55101 + descubrimiento UDP 55100.
+    slog("[3/4] Abriendo puertos en el Firewall de Windows (red privada)...");
+    const std::wstring netsh = system32(L"netsh.exe");
+    for (const wchar_t* old : kOldRules) {
+        run_process(netsh, std::format(L"advfirewall firewall delete rule name=\"{}\"", old));
     }
-
-    // 3. Reload the driver so the new modes appear.
-    slog("[3/4] Reiniciando el monitor virtual para aplicar las resoluciones...");
-    if (!restart_vdd_device()) {
-        slog("  Aviso: no se pudo reiniciar el driver; las resoluciones nuevas aparecen al reiniciar Windows.");
-    } else {
-        std::this_thread::sleep_for(std::chrono::seconds(3));
-    }
-
-    // 4. Firewall (private networks): stream TCP 55101 + discovery UDP 55100.
-    slog("[4/4] Abriendo puertos en el Firewall de Windows (red privada)...");
-    const std::wstring netsh = L"C:\\Windows\\System32\\netsh.exe";
-    struct Rule { const wchar_t* name; const wchar_t* proto; int port; };
-    for (const Rule& rule : {Rule{L"TwinScreen Stream (TCP 55101)", L"TCP", 55101},
-                             Rule{L"TwinScreen Discovery (UDP 55100)", L"UDP", 55100}}) {
+    for (const Rule& rule : kRules) {
         if (run_process(netsh, std::format(L"advfirewall firewall show rule name=\"{}\"", rule.name)).ok()) {
             slog("  Regla existente: " + narrow(rule.name));
             continue;
@@ -340,6 +671,48 @@ int perform_setup() {
         if (!r.ok()) ++failures;
     }
 
+    // 4. No decir "listo" si el monitor virtual no quedó instalado.
+    slog("[4/4] Comprobando el monitor virtual...");
+    bool present = false;
+    for (int i = 0; i < 30 && !(present = query_virtual_display().driver_present); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    if (present) {
+        slog("  Monitor virtual instalado.");
+    } else {
+        slog("  ERROR: el monitor virtual no aparece. Probá reiniciar la PC o instalalo a mano desde "
+             "github.com/VirtualDrivers/Virtual-Display-Driver");
+        ++failures;
+    }
+
+    slog(failures == 0 ? "=== Listo ===" : std::format("=== Terminado con {} error(es) ===", failures));
+    return failures == 0 ? 0 : 1;
+}
+
+int perform_uninstall() {
+    slog("=== SideGlass: quitar lo agregado a Windows (administrador) ===");
+    int failures = 0;
+
+    if (marker_dword(L"DriverInstalled") != 0) {
+        slog("[1/3] Quitando el Virtual Display Driver que instaló SideGlass...");
+        uninstall_vdd_driver(failures);
+    } else {
+        slog("[1/3] No hay un driver instalado por SideGlass para quitar.");
+    }
+
+    slog("[2/3] Configuración del monitor virtual...");
+    undo_vdd_settings(failures);
+
+    slog("[3/3] Quitando las reglas del firewall...");
+    const std::wstring netsh = system32(L"netsh.exe");
+    for (const Rule& rule : kRules) {
+        run_process(netsh, std::format(L"advfirewall firewall delete rule name=\"{}\"", rule.name));
+    }
+    for (const wchar_t* old : kOldRules) {
+        run_process(netsh, std::format(L"advfirewall firewall delete rule name=\"{}\"", old));
+    }
+
+    if (failures == 0) RegDeleteKeyW(HKEY_LOCAL_MACHINE, kMarkerKey);
     slog(failures == 0 ? "=== Listo ===" : std::format("=== Terminado con {} error(es) ===", failures));
     return failures == 0 ? 0 : 1;
 }

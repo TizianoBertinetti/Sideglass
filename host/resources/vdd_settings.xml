@@ -11,7 +11,7 @@
         <g_refresh_rate>90</g_refresh_rate>
     </global>
     <resolutions>
-        <!-- 1728x1080 (16:10): largest mode the Snapdragon 680 can decode without host scaling.
+        <!-- 1728x1080 (16:10): fits tablets whose decoder stops at 1920x1088 (e.g. Snapdragon 680) without scaling.
              Recommended when a game is using the GPU (zero 3D work: VCN converts colours). -->
         <resolution>
             <width>1728</width>

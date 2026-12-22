@@ -57,7 +57,11 @@ private:
 };
 
 std::ofstream& log_file() {
-    static std::ofstream f(app_data_dir() / "twinscreen.log", std::ios::trunc);
+    static std::ofstream f = [] {
+        const auto path = app_data_dir() / "sideglass.log";
+        keep_previous_log(path);
+        return std::ofstream(path, std::ios::trunc);
+    }();
     return f;
 }
 

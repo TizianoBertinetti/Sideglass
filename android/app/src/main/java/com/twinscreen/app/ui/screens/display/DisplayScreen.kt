@@ -49,6 +49,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.twinscreen.app.data.security.PairingStore
 import com.twinscreen.app.data.stream.TwinScreenStreamClient
 import com.twinscreen.app.domain.model.HostEndpoint
 import com.twinscreen.app.domain.model.StreamStats
@@ -80,7 +81,10 @@ fun DisplayScreen(
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
 
     val context = LocalContext.current
-    val streamClient = remember { TwinScreenStreamClient(physicalScreenMm(context)) }
+    val streamClient = remember {
+        val store = PairingStore(context)
+        TwinScreenStreamClient(physicalScreenMm(context), store::key)
+    }
     val actionChannel = remember { Channel<Triple<Int, Int, Int>>(Channel.UNLIMITED) }
     val pendingMove = remember { AtomicReference<Pair<Int, Int>?>(null) }
     val wakeupChannel = remember { Channel<Unit>(Channel.CONFLATED) }
@@ -138,6 +142,7 @@ fun DisplayScreen(
         val maxRetries = 3
         while (isActive) {
             var lastError: String? = null
+            var needsUser = false
             streamClient.streamToSurface(
                 hostIp = host.ip,
                 port = host.port,
@@ -147,11 +152,16 @@ fun DisplayScreen(
                     if (it.currentFps > 0) attempt = 0
                     stats = it
                 },
-                onError = { err -> lastError = err },
+                onError = { err, fatal ->
+                    lastError = err
+                    needsUser = fatal
+                },
             )
             if (!isActive) break
             attempt++
-            if (attempt > maxRetries) {
+            // Pairing and version problems need the user. One retry only: over USB the key may still
+            // be on its way when the app opens.
+            if (attempt > maxRetries || (needsUser && attempt > 1)) {
                 onDisconnect(lastError ?: "Conexión perdida")
                 break
             }

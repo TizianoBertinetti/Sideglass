@@ -33,11 +33,17 @@ public:
     // Opens the TwinScreen app already pointed at the USB tunnel.
     bool launch_app(const std::string& serial, uint16_t port, std::string& err);
     bool app_installed(const std::string& serial);
+    // versionName of the installed app ("" = unknown).
+    std::string app_version(const std::string& serial);
+    // Hands the pairing link to the app through its provider (only adb's shell can write there).
+    // The key travels on stdin: never in arguments, logs or shared storage.
+    bool pair(const std::string& serial, const std::string& pairing_uri);
     // Installs/updates an APK (the tablet may ask the user to confirm on screen).
     bool install(const std::string& serial, const std::filesystem::path& apk, std::string& out);
 
 private:
-    ProcessResult run(const std::string& serial, const std::wstring& args, DWORD timeout_ms = 15000);
+    ProcessResult run(const std::string& serial, const std::wstring& args, DWORD timeout_ms = 15000,
+                      std::string_view input = {});
     std::filesystem::path exe_;
     bool server_started_ = false;
 };

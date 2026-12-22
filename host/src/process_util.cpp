@@ -64,23 +64,38 @@ HANDLE open_nul(bool write) {
 
 } // namespace
 
-ProcessResult run_process(const std::wstring& exe, const std::wstring& args, DWORD timeout_ms) {
+ProcessResult run_process(const std::wstring& exe, const std::wstring& args, DWORD timeout_ms,
+                          std::string_view input) {
     ProcessResult r;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return r;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul_in = open_nul(false);
-    if (nul_in == INVALID_HANDLE_VALUE) {
+    HANDLE in_rd = INVALID_HANDLE_VALUE;
+    if (input.empty()) {
+        in_rd = open_nul(false);
+    } else {
+        HANDLE in_wr = nullptr;
+        // The pipe buffer holds the whole input, so writing before the child starts cannot block.
+        if (CreatePipe(&in_rd, &in_wr, &sa, static_cast<DWORD>(input.size()) + 16)) {
+            SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+            DWORD written = 0;
+            WriteFile(in_wr, input.data(), static_cast<DWORD>(input.size()), &written, nullptr);
+            CloseHandle(in_wr);
+        } else {
+            in_rd = INVALID_HANDLE_VALUE;
+        }
+    }
+    if (in_rd == INVALID_HANDLE_VALUE) {
         CloseHandle(wr);
         CloseHandle(rd);
         return r;
     }
 
     PROCESS_INFORMATION pi{};
-    const bool started = create_with_handles(exe, args, nul_in, wr, pi);
+    const bool started = create_with_handles(exe, args, in_rd, wr, pi);
     CloseHandle(wr);
-    CloseHandle(nul_in);
+    CloseHandle(in_rd);
     if (!started) {
         CloseHandle(rd);
         return r;

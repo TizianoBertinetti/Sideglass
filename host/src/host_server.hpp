@@ -2,6 +2,7 @@
 
 #include "display_manager.hpp"
 #include "protocol.hpp"
+#include "secure.hpp"
 #include "video_encoder.hpp"
 
 #include <cstdint>
@@ -24,6 +25,7 @@ struct HostConfig {
     uint32_t bitrate_bps = 20'000'000;
     EncoderBackend encoder = EncoderBackend::Auto;
     bool keep_hdr = false; // do not switch the virtual display to SDR
+    Key key{};             // pairing key; the server does not start without it
 };
 
 // Live state of the server, refreshed once per second while streaming. Read by the GUI.
@@ -36,6 +38,11 @@ struct LiveStats {
     uint16_t height = 0;
     uint16_t screen_w_mm = 0; // tablet screen size reported in the hello (0 = unknown)
     uint16_t screen_h_mm = 0;
+    uint16_t decoder_max_w = 0; // decoder limits reported in the hello (0 = unknown)
+    uint16_t decoder_max_h = 0;
+    uint32_t decoder_max_blocks = 0;
+    std::string alert;      // last rejected connection, in words for the user
+    uint64_t alert_id = 0;  // increments with each rejection
     std::string encoder;
     std::string display;
     double fps = 0;
@@ -53,6 +60,9 @@ struct LiveStats {
 void apply_process_tuning();
 
 uint32_t parse_bitrate(std::string_view text);
+
+// Why a connection was refused, for the window and the log ("" = not worth reporting).
+std::string handshake_alert(HandshakeResult result, std::string_view ip, uint16_t client_version);
 
 // Capture+encode without a client, printing timings (diagnostics).
 int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const std::string& dump_path);

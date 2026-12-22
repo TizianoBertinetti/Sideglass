@@ -103,7 +103,7 @@ inline std::string get_local_hostname() {
     if (gethostname(name, sizeof(name) - 1) == 0) {
         return std::string(name);
     }
-    return "TwinScreen-PC";
+    return "SideGlass-PC";
 }
 
 } // namespace twinscreen

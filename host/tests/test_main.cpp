@@ -1,0 +1,538 @@
+// Tests de consola sin framework:
+//   sideglass_tests                  pruebas (ctest)
+//   sideglass_tests --write-vectors  regenera protocol/vectors.txt (compartido con Kotlin)
+//   sideglass_tests --interop        acepta una conexión en 127.0.0.1 para el test de Kotlin
+//   sideglass_tests --bench          costo del cifrado por cuadro a 50 Mbps y 90 fps
+#include "logic.hpp"
+#include "net_raii.hpp"
+#include "protocol.hpp"
+#include "qr.hpp"
+#include "secure.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <thread>
+
+using namespace twinscreen;
+using namespace std::chrono_literals;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": FALLO: " << #cond << "\n";     \
+            ++g_failures;                                                                \
+        }                                                                                \
+    } while (0)
+
+Key test_key() {
+    Key k{};
+    for (size_t i = 0; i < k.size(); ++i) k[i] = static_cast<uint8_t>(i);
+    return k;
+}
+
+std::span<const uint8_t> text(std::string_view s) {
+    return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
+}
+
+// Valores que C++ y Kotlin tienen que calcular igual, byte por byte.
+std::map<std::string, std::string> compute_vectors() {
+    const Key key = test_key();
+    Nonce16 pc{}, client{};
+    for (size_t i = 0; i < 16; ++i) {
+        pc[i] = static_cast<uint8_t>(0xA0 + i);
+        client[i] = static_cast<uint8_t>(0xB0 + i);
+    }
+    const auto hello = host_hello(key, pc);
+    std::vector<uint8_t> prefix = {'S', 'G', 'L', '2', 0, 2, 0, 0};
+    prefix.insert(prefix.end(), client.begin(), client.end());
+
+    std::map<std::string, std::string> v;
+    v["key"] = hex(key);
+    v["nonce_pc"] = hex(pc);
+    v["nonce_client"] = hex(client);
+    v["key_id"] = hex(key_id(key));
+    v["host_hello"] = hex(hello);
+    v["client_mac"] = hex(client_mac(key, hello, prefix));
+    v["host_mac"] = hex(host_mac(key, hello, prefix));
+    const Key h2c = session_key(key, "tcp-h2c", pc, client);
+    const Key c2h = session_key(key, "tcp-c2h", pc, client);
+    const Key udp = session_key(key, "udp-h2c", pc, client);
+    v["tcp_h2c"] = hex(h2c);
+    v["tcp_c2h"] = hex(c2h);
+    v["udp_h2c"] = hex(udp);
+
+    // Dos registros TCP PC -> app seguidos (contadores 0 y 1) y dos datagramas UDP.
+    SecureChannel channel;
+    channel.init(h2c, c2h);
+    std::vector<uint8_t> rec0, rec1;
+    channel.seal_record(text("hola "), text("tablet"), rec0);
+    channel.seal_record(text("segundo"), {}, rec1);
+    v["record0"] = hex(rec0);
+    v["record1"] = hex(rec1);
+    UdpSealer sealer;
+    sealer.init(udp);
+    std::array<uint8_t, 64> d0{}, d1{};
+    const size_t n0 = sealer.seal(text("cuadro"), d0.data());
+    const size_t n1 = sealer.seal(text("cuadro"), d1.data());
+    v["datagram0"] = hex(std::span<const uint8_t>(d0.data(), n0));
+    v["datagram1"] = hex(std::span<const uint8_t>(d1.data(), n1));
+
+    v["pairing_code"] = pairing_code(key);
+    const std::string uri = pairing_uri(key, "PC-de-prueba");
+    v["pairing_uri"] = uri;
+    if (const auto code = qr::encode(uri)) {
+        std::string rows;
+        for (int y = 0; y < code->size; ++y) {
+            for (int x = 0; x < code->size; ++x) rows += code->dark(x, y) ? '1' : '0';
+            if (y + 1 < code->size) rows += '/';
+        }
+        v["qr"] = rows;
+    }
+    return v;
+}
+
+std::map<std::string, std::string> read_vectors() {
+    std::map<std::string, std::string> out;
+    std::ifstream f(SIDEGLASS_VECTORS);
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto eq = line.find('=');
+        if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
+        std::string value = line.substr(eq + 1);
+        if (!value.empty() && value.back() == '\r') value.pop_back();
+        out[line.substr(0, eq)] = value;
+    }
+    return out;
+}
+
+void test_vectors() {
+    const auto expected = read_vectors();
+    const auto actual = compute_vectors();
+    CHECK(!expected.empty());
+    CHECK(expected == actual);
+}
+
+void test_tampered_and_repeated_records_are_rejected() {
+    const Key a = session_key(test_key(), "tcp-h2c", text("x"), text("y"));
+    const Key b = session_key(test_key(), "tcp-c2h", text("x"), text("y"));
+    CHECK(a != b); // claves separadas por sentido y canal
+    SecureChannel pc, app;
+    CHECK(pc.init(a, b));
+    CHECK(app.init(b, a));
+
+    std::vector<uint8_t> wire, plain;
+    CHECK(pc.seal_record(text("toque"), {}, wire));
+    const std::span<const uint8_t> sealed(wire.data() + 4, wire.size() - 4);
+    auto altered = std::vector<uint8_t>(sealed.begin(), sealed.end());
+    altered[0] ^= 1;
+    CHECK(!app.open_record(altered, plain));
+    CHECK(app.open_record(sealed, plain));
+    CHECK(std::string(plain.begin(), plain.end()) == "toque");
+    CHECK(!app.open_record(sealed, plain));      // repetido
+    CHECK(!pc.open_record(sealed, plain));       // reflejado al que lo mandó
+    CHECK(!app.open_record(sealed.first(8), plain));
+
+    // Un registro salteado también corta: los contadores son estrictos en TCP.
+    std::vector<uint8_t> second, third;
+    CHECK(pc.seal_record(text("dos"), {}, second));
+    CHECK(pc.seal_record(text("tres"), {}, third));
+    CHECK(!app.open_record(std::span<const uint8_t>(third).subspan(4), plain));
+}
+
+void test_parse_packet() {
+    auto record = std::vector<uint8_t>();
+    const auto header = encode_header(PacketType::Touch, 8);
+    record.assign(header.begin(), header.end());
+    record.resize(kHeaderSize + 8);
+    PacketView view;
+    CHECK(parse_packet(record, view));
+    CHECK(view.type == PacketType::Touch && view.payload.size() == 8);
+    record.push_back(0); // el largo declarado no coincide
+    CHECK(!parse_packet(record, view));
+    CHECK(!parse_packet(std::span<const uint8_t>(record).first(4), view));
+}
+
+struct SocketPair {
+    UniqueSocket server, client;
+};
+
+SocketPair loopback_pair() {
+    UniqueSocket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(addr);
+    bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), len);
+    listen(listener.get(), 1);
+    getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &len);
+    SocketPair pair;
+    pair.client.reset(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    connect(pair.client.get(), reinterpret_cast<sockaddr*>(&addr), len);
+    pair.server.reset(accept(listener.get(), nullptr, nullptr));
+    return pair;
+}
+
+// Hace de app: responde el reto con `key`. Devuelve true si la PC probó tener la misma clave.
+bool fake_app(SOCKET sock, const Key& key, uint16_t version) {
+    std::array<uint8_t, kHostHelloSize> hello{};
+    if (!recv_all(sock, hello)) return false;
+    std::array<uint8_t, kClientReplySize> reply{'S', 'G', 'L', '2'};
+    write_be16(reply.data() + 4, version);
+    random_bytes(std::span<uint8_t>(reply).subspan(8, kNonceSize));
+    const auto prefix = std::span<const uint8_t>(reply).first(kClientReplySize - kMacSize);
+    const auto mac = client_mac(key, hello, prefix);
+    std::copy(mac.begin(), mac.end(), reply.begin() + prefix.size());
+    if (!send_all(sock, reply)) return false;
+    Mac proof{};
+    return recv_all(sock, proof) && constant_time_equal(proof, host_mac(key, hello, prefix));
+}
+
+HandshakeResult handshake_with(const std::function<void(SOCKET)>& app) {
+    auto pair = loopback_pair();
+    std::thread client([&] {
+        app(pair.client.get());
+        shutdown(pair.client.get(), SD_BOTH);
+    });
+    SessionKeys keys;
+    const auto result = server_handshake(pair.server.get(), test_key(), 500ms, keys);
+    pair.server.reset();
+    client.join();
+    return result;
+}
+
+void test_handshake() {
+    bool proved = false;
+    CHECK(handshake_with([&](SOCKET s) { proved = fake_app(s, test_key(), kProtocolVersion); }) == HandshakeResult::Ok);
+    CHECK(proved);
+
+    Key other = test_key();
+    other[0] ^= 1;
+    proved = true;
+    CHECK(handshake_with([&](SOCKET s) { proved = fake_app(s, other, kProtocolVersion); }) == HandshakeResult::Rejected);
+    CHECK(!proved); // a un desconocido la PC no le prueba nada
+
+    // Tablet sin la clave de esta PC: la app responde con el HMAC en cero para que acá se avise.
+    CHECK(handshake_with([](SOCKET s) {
+              std::array<uint8_t, kHostHelloSize> hello{};
+              if (!recv_all(s, hello)) return;
+              std::array<uint8_t, kClientReplySize> reply{'S', 'G', 'L', '2'};
+              write_be16(reply.data() + 4, kProtocolVersion);
+              send_all(s, reply);
+          }) == HandshakeResult::Rejected);
+
+    CHECK(handshake_with([](SOCKET s) { fake_app(s, test_key(), 99); }) == HandshakeResult::VersionMismatch);
+
+    // App vieja: manda su ClientHello sin cifrar apenas conecta.
+    CHECK(handshake_with([](SOCKET s) {
+              const auto header = encode_header(PacketType::ClientHello, 16);
+              send_all(s, header);
+          }) == HandshakeResult::OldApp);
+
+    // Un toque sin emparejar es basura: nunca llega a la sesión.
+    CHECK(handshake_with([](SOCKET s) {
+              std::array<uint8_t, kClientReplySize> junk{'T', 'O', 'C', 'A'};
+              send_all(s, junk);
+          }) == HandshakeResult::Failed);
+
+    // El plazo es total: con un encabezado válido, mandar el resto de a un byte no lo estira.
+    const auto start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration took{};
+    auto pair = loopback_pair();
+    std::thread slow([&] {
+        std::array<uint8_t, 8> head{'S', 'G', 'L', '2'};
+        write_be16(head.data() + 4, kProtocolVersion);
+        send_all(pair.client.get(), head);
+        for (int i = 0; i < 20; ++i) {
+            std::this_thread::sleep_for(100ms);
+            const std::array<uint8_t, 1> byte{0};
+            if (!send_all(pair.client.get(), byte)) break;
+        }
+    });
+    SessionKeys keys;
+    CHECK(server_handshake(pair.server.get(), test_key(), 500ms, keys) == HandshakeResult::Failed);
+    took = std::chrono::steady_clock::now() - start;
+    pair.server.reset();
+    slow.join();
+    CHECK(took >= 450ms && took < 900ms);
+}
+
+// Un handshake pendiente se puede descartar sin esperar su plazo.
+void test_handshake_cancel() {
+    auto pair = loopback_pair();
+    std::stop_source cancel;
+    std::thread later([&] {
+        std::this_thread::sleep_for(50ms);
+        cancel.request_stop();
+    });
+    SessionKeys keys;
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(server_handshake(pair.server.get(), test_key(), 5s, keys, nullptr, cancel.get_token()) ==
+          HandshakeResult::Failed);
+    CHECK(std::chrono::steady_clock::now() - start < 1s);
+    later.join();
+}
+
+void test_handshake_to_drop() {
+    CHECK(handshake_to_drop({1, 2, 2, 3, 3, 3}) == 3); // el más viejo de la IP que más ocupa
+    CHECK(handshake_to_drop({7, 8}) == 0);             // empate: el más viejo
+}
+
+void test_pairing_code_and_key_file() {
+    const Key key = test_key();
+    const auto code = pairing_code(key);
+    CHECK(code.size() == 56 + 13);
+    CHECK(parse_pairing_code(code) == key);
+    std::string messy = code;
+    std::transform(messy.begin(), messy.end(), messy.begin(),
+                   [](unsigned char c) { return c == '-' ? ' ' : static_cast<char>(std::tolower(c)); });
+    CHECK(parse_pairing_code(messy) == key);
+    std::string wrong = code;
+    wrong[0] = wrong[0] == '0' ? '1' : '0';
+    CHECK(!parse_pairing_code(wrong));
+    CHECK(!parse_pairing_code("ABCD"));
+    CHECK(!parse_pairing_code(code + "0000"));
+
+    const auto dir = std::filesystem::temp_directory_path() / std::format("sg-test-{}", GetCurrentProcessId());
+    std::filesystem::create_directories(dir);
+    std::string error;
+    const auto first = load_or_create_key(dir / "pairing.key", error);
+    CHECK(first.has_value());
+    CHECK(load_or_create_key(dir / "pairing.key", error) == first); // persiste
+    std::ifstream f(dir / "pairing.key", std::ios::binary);
+    const std::string stored((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    // DPAPI: la clave no queda en claro en el disco.
+    CHECK(std::search(stored.begin(), stored.end(), reinterpret_cast<const char*>(first->data()),
+                      reinterpret_cast<const char*>(first->data()) + first->size()) == stored.end());
+    std::filesystem::remove_all(dir);
+}
+
+void test_qr() {
+    const auto small = qr::encode("sideglass");
+    CHECK(small && small->size == 21);
+    CHECK(small && small->dark(0, 0) && !small->dark(1, 1) && small->dark(3, 3)); // patrón de búsqueda
+    CHECK(!qr::encode(std::string(400, 'a'))); // no entra: se informa, no se trunca
+}
+
+void test_config_flags_and_versions() {
+    CHECK(config_flags(false, false) == 0);
+    CHECK(config_flags(true, false) == kConfigFlagIntraRefresh);
+    CHECK(config_flags(false, true) == kConfigFlagHevc); // Media Foundation no anuncia intra-refresh
+
+    CHECK(parse_version("v1.2.3") == (std::array<int, 3>{1, 2, 3}));
+    CHECK(parse_version("0.5") == (std::array<int, 3>{0, 5, 0}));
+    CHECK(!parse_version("beta"));
+    CHECK(newer_release(R"([{"tag_name":"v0.5.0"},{"tag_name": "v0.10.0"}])", "0.5.0") == "0.10.0");
+    CHECK(!newer_release(R"([{"tag_name":"v0.5.0"}])", "0.5.0"));
+    CHECK(!newer_release(R"({"message":"Not Found"})", "0.5.0"));
+    CHECK(!newer_release("", "0.5.0"));
+}
+
+void test_vdd_merge() {
+    const std::string ours =
+        "<vdd_settings><resolutions>\n<resolution><width>1728</width><height>1080</height></resolution>\n"
+        "<resolution><width>1920</width><height>1200</height></resolution>\n</resolutions></vdd_settings>";
+    const std::string theirs =
+        "<vdd_settings><monitors><count>3</count></monitors><resolutions>\n"
+        "<resolution><width> 1920 </width><height>1200</height></resolution>\n</resolutions></vdd_settings>";
+    const auto merged = merge_vdd_settings(theirs, ours);
+    CHECK(merged.has_value());
+    if (merged) {
+        CHECK(merged->find("<count>3</count>") != std::string::npos); // no se pisa lo ajeno
+        CHECK(merged->find("<width>1728</width>") != std::string::npos);
+        CHECK(merged->find("<width>1920</width>") == std::string::npos); // no se duplica
+        CHECK(!merge_vdd_settings(*merged, ours));                      // ya está todo
+        // Desinstalar vuelve al original...
+        CHECK(remove_added_resolutions(*merged, ours, theirs) == theirs);
+        // ...y conserva lo que se cambió después, sin volver al respaldo.
+        auto edited = *merged;
+        edited.replace(edited.find("<count>3</count>"), 16, "<count>2</count>");
+        const auto cleaned = remove_added_resolutions(edited, ours, theirs);
+        CHECK(cleaned && cleaned->find("<count>2</count>") != std::string::npos);
+        CHECK(cleaned && cleaned->find("<width>1728</width>") == std::string::npos);
+        CHECK(cleaned && cleaned->find("<width> 1920 </width>") != std::string::npos);
+        // Una resolución agregada que el usuario cambió ya es suya.
+        auto changed = *merged;
+        changed.replace(changed.find("<width>1728</width>"), 19, "<width>1600</width>");
+        CHECK(!remove_added_resolutions(changed, ours, theirs));
+    }
+    CHECK(!merge_vdd_settings("<otra cosa/>", ours));
+}
+
+void test_network_warning() {
+    CHECK(!should_warn_public_network({}));
+    CHECK(!should_warn_public_network({{false, true}}));
+    CHECK(should_warn_public_network({{true, true}}));
+    CHECK(!should_warn_public_network({{false, true}, {true, false}})); // adaptador virtual no identificado
+    CHECK(should_warn_public_network({{true, false}}));
+}
+
+void test_vdd_device_id() {
+    CHECK(is_vdd_device_id(L"Root\\MttVDD"));
+    CHECK(is_vdd_device_id(L"MONITOR\\MTT1337\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000"));
+    CHECK(!is_vdd_device_id(L"Root\\Parsec\\VDA")); // otro adaptador "virtual display"
+    CHECK(!is_vdd_device_id(L"MONITOR\\PSCCDD0\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0001"));
+    CHECK(!is_vdd_device_id(L"PCI\\VEN_1002&DEV_1638"));
+    CHECK(!is_vdd_device_id(L""));
+}
+
+void test_recommended_mode() {
+    ClientHello tablet{};
+    tablet.max_width = 1920;
+    tablet.max_height = 1088;
+    tablet.max_blocks_per_frame = 8160;
+    const std::vector<std::array<uint16_t, 2>> modes = {{1920, 1200}, {1920, 1080}, {1728, 1080}, {1280, 800}};
+    CHECK(recommended_mode(modes, tablet, 237, 148) == 2); // pantalla 16:10
+    CHECK(recommended_mode(modes, tablet, 0, 0) == 1);     // forma desconocida: el más grande
+    CHECK(recommended_mode({{3840, 2160}}, tablet, 0, 0) == -1);
+}
+
+void test_data_dir_migration() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / std::format("sg-migrate-{}", GetCurrentProcessId());
+    fs::remove_all(root);
+    fs::create_directories(root / "TwinScreen");
+    std::ofstream(root / "TwinScreen" / "settings.ini") << "fps=90\n";
+
+    migrate_data_dir(root / "TwinScreen", root / "SideGlass");
+    CHECK(fs::exists(root / "SideGlass" / "settings.ini"));
+
+    // Con la carpeta nueva ya creada no se toca ni se pisa nada.
+    fs::create_directories(root / "TwinScreen");
+    std::ofstream(root / "TwinScreen" / "settings.ini") << "fps=30\n";
+    migrate_data_dir(root / "TwinScreen", root / "SideGlass");
+    std::string line;
+    std::ifstream in(root / "SideGlass" / "settings.ini");
+    std::getline(in, line);
+    in.close();
+    CHECK(line == "fps=90");
+    CHECK(fs::exists(root / "TwinScreen" / "settings.ini"));
+
+    std::ofstream(root / "x.log") << "sesion 1";
+    keep_previous_log(root / "x.log");
+    CHECK(fs::exists(root / "x.anterior.log") && !fs::exists(root / "x.log"));
+    fs::remove_all(root);
+}
+
+// Servidor de una sola conexión para SecureInteropTest.kt: handshake, lee un registro y lo devuelve
+// por TCP y por dos datagramas UDP al puerto que venga en los primeros 2 bytes.
+int interop_server() {
+    UniqueSocket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(addr);
+    if (bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), len) != 0 || listen(listener.get(), 1) != 0) return 1;
+    getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &len);
+    std::cout << ntohs(addr.sin_port) << std::endl;
+
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(listener.get(), &fds);
+    timeval tv{20, 0};
+    if (select(0, &fds, nullptr, nullptr, &tv) <= 0) return 1;
+    UniqueSocket client(accept(listener.get(), nullptr, nullptr));
+    const DWORD timeout = 10000;
+    setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    SessionKeys keys;
+    if (server_handshake(client.get(), test_key(), 10s, keys) != HandshakeResult::Ok) return 2;
+    SecureChannel channel;
+    channel.init(keys.tcp_h2c, keys.tcp_c2h);
+    std::vector<uint8_t> request;
+    if (!channel.recv(client.get(), request, 4096) || request.size() < 2) return 3;
+
+    UdpSealer sealer;
+    sealer.init(keys.udp_h2c);
+    UniqueSocket udp(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    sockaddr_in dest = addr;
+    dest.sin_port = htons(read_be16(request.data()));
+    std::vector<uint8_t> datagram(request.size() + kUdpOverhead);
+    for (int i = 0; i < 2; ++i) {
+        const size_t n = sealer.seal(request, datagram.data());
+        sendto(udp.get(), reinterpret_cast<const char*>(datagram.data()), static_cast<int>(n), 0,
+               reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+    }
+    return channel.send(client.get(), request) && channel.send(client.get(), request) ? 0 : 4;
+}
+
+double percentile(std::vector<double> v, double p) {
+    std::sort(v.begin(), v.end());
+    return v[static_cast<size_t>(p * static_cast<double>(v.size() - 1))];
+}
+
+// Un cuadro a 50 Mbps y 90 fps son ~69 KB: un registro TCP, o los datagramas UDP (con paridad FEC).
+int bench() {
+    constexpr size_t kFrame = 50'000'000 / 8 / 90;
+    constexpr int kFrames = 2000;
+    std::vector<uint8_t> frame(kFrame);
+    random_bytes(frame);
+    SecureChannel channel;
+    channel.init(test_key(), test_key());
+    UdpSealer sealer;
+    sealer.init(test_key());
+    const auto header = encode_header(PacketType::VideoFrame, static_cast<uint32_t>(frame.size()));
+    std::vector<uint8_t> wire;
+    std::vector<uint8_t> datagram(kUdpHeaderSize + kUdpMaxPayload);
+    std::vector<uint8_t> out(datagram.size() + kUdpOverhead);
+    const size_t fragments = (kFrame + kUdpMaxPayload - 1) / kUdpMaxPayload;
+    const size_t datagrams = fragments + (fragments + kFecGroupSize - 1) / kFecGroupSize;
+    std::vector<double> tcp, udp;
+    for (int i = 0; i < kFrames; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        channel.seal_record(header, frame, wire);
+        const auto t1 = std::chrono::steady_clock::now();
+        for (size_t d = 0; d < datagrams; ++d) sealer.seal(datagram, out.data());
+        const auto t2 = std::chrono::steady_clock::now();
+        tcp.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        udp.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+    }
+    std::cout << std::format("cuadro de {} bytes, {} cuadros\n", kFrame, kFrames);
+    std::cout << std::format("TCP (1 registro):    mediana {:.3f} ms, p99 {:.3f} ms\n", percentile(tcp, 0.5),
+                             percentile(tcp, 0.99));
+    std::cout << std::format("UDP ({} datagramas): mediana {:.3f} ms, p99 {:.3f} ms\n", datagrams,
+                             percentile(udp, 0.5), percentile(udp, 0.99));
+    return percentile(tcp, 0.99) < 1.0 && percentile(udp, 0.99) < 1.0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    WinsockGuard wsa;
+    const std::string_view mode = argc > 1 ? argv[1] : "";
+    if (mode == "--interop") return interop_server();
+    if (mode == "--bench") return bench();
+    if (mode == "--write-vectors") {
+        std::ofstream f(SIDEGLASS_VECTORS, std::ios::binary | std::ios::trunc);
+        f << "# Vectores del protocolo SGL2, compartidos por los tests de C++ y de Kotlin.\n"
+             "# Se regeneran con: sideglass_tests --write-vectors (solo al cambiar el protocolo).\n";
+        for (const auto& [k, v] : compute_vectors()) f << k << '=' << v << '\n';
+        return f ? 0 : 1;
+    }
+    test_vectors();
+    test_tampered_and_repeated_records_are_rejected();
+    test_parse_packet();
+    test_handshake();
+    test_handshake_cancel();
+    test_handshake_to_drop();
+    test_pairing_code_and_key_file();
+    test_qr();
+    test_config_flags_and_versions();
+    test_vdd_merge();
+    test_network_warning();
+    test_vdd_device_id();
+    test_recommended_mode();
+    test_data_dir_migration();
+    if (g_failures == 0) std::cout << "OK\n";
+    return g_failures == 0 ? 0 : 1;
+}

@@ -3,6 +3,9 @@ package com.twinscreen.app.data.stream
 import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
+import com.twinscreen.app.data.security.PairingException
+import com.twinscreen.app.data.security.Secure
+import com.twinscreen.app.data.security.UdpOpener
 import com.twinscreen.app.domain.model.StreamStats
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +20,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
@@ -33,8 +35,12 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * @param screenSizeMm physical size of this screen (width, height in mm, current orientation),
  *   sent in the hello so the PC can draw the tablet to scale next to its monitors. 0 = unknown.
+ * @param keyFor pairing key for the key id announced by the PC (null = not paired).
  */
-class TwinScreenStreamClient(private val screenSizeMm: Pair<Int, Int> = 0 to 0) {
+class TwinScreenStreamClient(
+    private val screenSizeMm: Pair<Int, Int> = 0 to 0,
+    private val keyFor: (String) -> ByteArray?,
+) {
     companion object {
         private const val MAGIC = 0x54574E53 // "TWNS"
         private const val TYPE_CONFIG = 0x01
@@ -225,7 +231,7 @@ class TwinScreenStreamClient(private val screenSizeMm: Pair<Int, Int> = 0 to 0) 
         port: Int,
         surface: Surface,
         onStats: (StreamStats) -> Unit,
-        onError: (String) -> Unit,
+        onError: (message: String, needsUser: Boolean) -> Unit,
     ) = withContext(Dispatchers.IO) {
         var socket: Socket? = null
         var udpSocket: DatagramSocket? = null
@@ -256,13 +262,15 @@ class TwinScreenStreamClient(private val screenSizeMm: Pair<Int, Int> = 0 to 0) 
                 }
             }
             sessionSocket.connect(InetSocketAddress(hostIp, port), 5000)
+            // Nothing is read or written before both sides prove they share the pairing key.
+            val session = Secure.clientHandshake(sessionSocket, keyFor)
 
-            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
+            val input = DataInputStream(session.input)
             // connect() blocks and ignores coroutine cancellation: if this session was superseded
             // meanwhile (surface recreated, new launch intent), give up before touching shared state.
             currentCoroutineContext().ensureActive()
             if (generation != sessionGeneration.get()) throw java.util.concurrent.CancellationException("superseded")
-            val out = DataOutputStream(socket.getOutputStream())
+            val out = DataOutputStream(session.output)
             myOut = out
 
             val useUdp = hostIp != "127.0.0.1" && hostIp != "localhost"
@@ -295,6 +303,8 @@ class TwinScreenStreamClient(private val screenSizeMm: Pair<Int, Int> = 0 to 0) 
                     val delay = NetworkDelayEstimator()
                     val pktBuf = ByteArray(2048)
                     val packet = DatagramPacket(pktBuf, pktBuf.size)
+                    val opener = UdpOpener(session.udpKey)
+                    val plainBuf = ByteArray(2048)
                     var bytesInWindow = 0L
                     var dropsInWindow = 0
                     var windowStartMs = System.currentTimeMillis()
@@ -398,8 +408,14 @@ class TwinScreenStreamClient(private val screenSizeMm: Pair<Int, Int> = 0 to 0) 
                             if (pendingReassemblerReset.getAndSet(false)) {
                                 reassembler.resetAll()
                             }
+                            // Forged, altered or repeated datagrams are dropped here.
+                            val plainLen = opener.open(pktBuf, packet.length, plainBuf)
+                            if (plainLen < 0) {
+                                periodic()
+                                continue
+                            }
                             feedbackBytes += packet.length
-                            val res = reassembler.onDatagram(pktBuf, packet.length)
+                            val res = reassembler.onDatagram(plainBuf, plainLen)
                             if (reassembler.lastPacketAccepted) {
                                 delay.onPacket(reassembler.lastSendTsUs, System.nanoTime() / 1000L)
                             }
@@ -526,7 +542,7 @@ class TwinScreenStreamClient(private val screenSizeMm: Pair<Int, Int> = 0 to 0) 
         } catch (ex: Exception) {
             Log.w("TwinScreen", "Stream ended: ${ex.javaClass.simpleName}: ${ex.message}")
             if (currentCoroutineContext().isActive && ex !is java.util.concurrent.CancellationException) {
-                onError(ex.message ?: "Connection lost")
+                onError(ex.message ?: "Conexión perdida", ex is PairingException)
             }
         } finally {
             closer?.cancel()

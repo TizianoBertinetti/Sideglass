@@ -1,37 +1,55 @@
 cmake_minimum_required(VERSION 3.21)
-project(TwinScreenHost VERSION 0.4.0 LANGUAGES CXX)
+
+# Única fuente de versión: el archivo VERSION de la raíz (también la lee Gradle).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" SG_VERSION LIMIT_COUNT 1)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
+project(SideGlassHost VERSION ${SG_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Runtime de VC++ estático: el exe abre en una PC sin el Redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# ---- Embedded resources: icon, Virtual Display Driver settings and (if built) the Android app ----
-set(TWINSCREEN_APK "${CMAKE_CURRENT_SOURCE_DIR}/../android/app/build/outputs/apk/debug/app-debug.apk"
-    CACHE FILEPATH "APK embedded in TwinScreen.exe (installed on the tablet from the GUI)")
+configure_file(resources/version.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/version.hpp @ONLY)
+
+# ---- Embedded resources: icon, version info, Virtual Display Driver settings and the Android app ----
+set(SG_APK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../android/app/build/outputs/apk")
+set(SIDEGLASS_APK "" CACHE FILEPATH "APK embedded in SideGlass.exe (default: signed release, else debug)")
+set(SG_APK "${SIDEGLASS_APK}")
+if(NOT SG_APK)
+    if(EXISTS "${SG_APK_DIR}/release/app-release.apk")
+        set(SG_APK "${SG_APK_DIR}/release/app-release.apk")
+    elseif(EXISTS "${SG_APK_DIR}/debug/app-debug.apk")
+        set(SG_APK "${SG_APK_DIR}/debug/app-debug.apk")
+    endif()
+endif()
 set(TS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/twinscreen.ico")
 set(TS_VDD "${CMAKE_CURRENT_SOURCE_DIR}/resources/vdd_settings.xml")
-if(EXISTS "${TWINSCREEN_APK}")
-    file(TO_CMAKE_PATH "${TWINSCREEN_APK}" TS_APK)
+if(SG_APK AND EXISTS "${SG_APK}")
+    file(TO_CMAKE_PATH "${SG_APK}" TS_APK)
     set(TS_APK_LINE "202 RCDATA \"${TS_APK}\"")
-    message(STATUS "TwinScreen: embedding Android app ${TS_APK}")
+    message(STATUS "SideGlass: embedding Android app ${TS_APK}")
 else()
     set(TS_APK_LINE "")
-    message(STATUS "TwinScreen: no APK found at ${TWINSCREEN_APK} (build the Android app first to embed it)")
+    message(WARNING "SideGlass: no APK found (build the Android app first to embed it)")
 endif()
 configure_file(resources/twinscreen.rc.in ${CMAKE_CURRENT_BINARY_DIR}/twinscreen.rc @ONLY)
 set(TS_RC_DEPS "${TS_ICON};${TS_VDD}")
 if(TS_APK_LINE)
-    list(APPEND TS_RC_DEPS "${TWINSCREEN_APK}")
+    list(APPEND TS_RC_DEPS "${SG_APK}")
 endif()
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/twinscreen.rc PROPERTIES OBJECT_DEPENDS "${TS_RC_DEPS}")
 
 set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
 
-add_executable(TwinScreen WIN32
+add_executable(SideGlass WIN32
     src/main.cpp
     src/gui.cpp
     src/preview_capture.cpp
     src/host_server.cpp
+    src/secure.cpp
+    src/update_check.cpp
     src/log_sink.cpp
     src/process_util.cpp
     src/adb.cpp
@@ -53,26 +71,22 @@ add_executable(TwinScreen WIN32
 )
 
 # GUI subsystem, but keep main(argc, argv): command-line modes attach to the parent console.
-target_link_options(TwinScreen PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/ENTRY:mainCRTStartup>)
+# /DEPENDENTLOADFLAG: imported DLLs come from System32, not from the exe's folder (Downloads).
+target_link_options(SideGlass PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/ENTRY:mainCRTStartup /DEPENDENTLOADFLAG:0x800>)
 
-target_include_directories(TwinScreen PRIVATE
+target_include_directories(SideGlass PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
 # Dear ImGui (MIT)
-target_include_directories(TwinScreen SYSTEM PRIVATE ${IMGUI_DIR})
+target_include_directories(SideGlass SYSTEM PRIVATE ${IMGUI_DIR})
 
 # AMD AMF SDK public headers (MIT, header-only; runtime amfrt64.dll ships with the AMD driver)
-target_include_directories(TwinScreen SYSTEM PRIVATE
+target_include_directories(SideGlass SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/include
 )
 
-target_compile_definitions(TwinScreen PRIVATE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    _WIN32_WINNT=0x0A00
-)
-
-target_link_libraries(TwinScreen PRIVATE
+target_link_libraries(SideGlass PRIVATE
     ws2_32
     iphlpapi
     dxgi
@@ -85,15 +99,36 @@ target_link_libraries(TwinScreen PRIVATE
     winmm
     user32
     gdi32
+    advapi32
     avrt
     d3dcompiler
     setupapi
+    newdev
+    bcrypt
+    crypt32
+    winhttp
     dwmapi
     shell32
     windowsapp # Windows.Graphics.Capture (window preview)
 )
 
-target_compile_options(TwinScreen PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /Zc:__cplusplus /utf-8>
-    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
-)
+# ---- Tests (ctest): protocol, crypto and setup logic. No window, no capture, only loopback ----
+enable_testing()
+add_executable(sideglass_tests tests/test_main.cpp src/secure.cpp)
+target_include_directories(sideglass_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(sideglass_tests PRIVATE ws2_32 bcrypt crypt32)
+target_compile_definitions(sideglass_tests PRIVATE
+    SIDEGLASS_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../protocol/vectors.txt")
+add_test(NAME sideglass_tests COMMAND sideglass_tests)
+
+foreach(target SideGlass sideglass_tests)
+    target_compile_definitions(${target} PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0A00
+    )
+    target_compile_options(${target} PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /Zc:__cplusplus /utf-8>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+    )
+endforeach()

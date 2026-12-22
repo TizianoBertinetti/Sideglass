@@ -1,13 +1,16 @@
-// TwinScreen: one exe for everything.
-//   TwinScreen.exe                 -> control panel (GUI)
-//   TwinScreen.exe --setup         -> elevated Windows setup (launched by the GUI through UAC)
-//   TwinScreen.exe --serve [...]   -> headless server in the console (diagnostics / scripting)
-//   TwinScreen.exe --bench N ...   -> capture+encode benchmark, --list-displays, --help
+// SideGlass: one exe for everything.
+//   SideGlass.exe                 -> control panel (GUI)
+//   SideGlass.exe --setup         -> elevated Windows setup (launched by the GUI through UAC)
+//   SideGlass.exe --uninstall     -> elevated removal of what --setup added
+//   SideGlass.exe --serve [...]   -> headless server in the console (diagnostics / scripting)
+//   SideGlass.exe --bench N ...   -> capture+encode benchmark, --list-displays, --help
+#include "app_paths.hpp"
 #include "display_manager.hpp"
 #include "gui.hpp"
 #include "host_server.hpp"
 #include "log_sink.hpp"
 #include "system_setup.hpp"
+#include "version.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -51,7 +54,7 @@ void attach_console() {
 
 void print_usage() {
     std::cout <<
-        "TwinScreen 0.4 - tablet como segundo monitor\n"
+        "SideGlass " SIDEGLASS_VERSION " - tablet como segundo monitor\n"
         "Sin argumentos abre el panel de control.\n"
         "  --serve                  Servidor sin interfaz (consola)\n"
         "  --list-displays          Lista las pantallas detectadas\n"
@@ -63,7 +66,8 @@ void print_usage() {
         "  --port <port>            Puerto TCP (default 55101)\n"
         "  --keep-hdr               No apagar el HDR del monitor virtual\n"
         "  --bench <s> [--bench-raw] [--bench-intra] [--dump file.h264]  Benchmark sin tablet\n"
-        "  --setup                  Configura Windows (requiere administrador)\n";
+        "  --setup                  Configura Windows (requiere administrador)\n"
+        "  --uninstall              Quita lo que agregó la configuración (requiere administrador)\n";
 }
 
 struct CliOptions {
@@ -72,6 +76,7 @@ struct CliOptions {
     bool list = false;
     bool help = false;
     bool setup = false;
+    bool uninstall = false;
     int bench_seconds = 0;
     bool bench_raw = false;
     bool bench_intra = false;
@@ -89,6 +94,7 @@ CliOptions parse_args(int argc, char* argv[]) {
         if (arg == "--help" || arg == "-h") o.help = true;
         else if (arg == "--serve") o.serve = true;
         else if (arg == "--setup") o.setup = true;
+        else if (arg == "--uninstall") o.uninstall = true;
         else if (arg == "--list-displays") o.list = true;
         else if (arg == "--display") {
             const auto v = next();
@@ -114,7 +120,7 @@ CliOptions parse_args(int argc, char* argv[]) {
         else throw std::runtime_error(std::format("Opcion desconocida: {}", arg));
     }
     // Any streaming option without an explicit mode means "serve" (old command lines keep working).
-    if (!o.help && !o.setup && !o.list && o.bench_seconds == 0) o.serve = true;
+    if (!o.help && !o.setup && !o.uninstall && !o.list && o.bench_seconds == 0) o.serve = true;
     return o;
 }
 
@@ -127,8 +133,10 @@ int run_cli(int argc, char* argv[]) {
         return 0;
     }
     if (o.setup) {
-        const int code = twinscreen::perform_setup();
-        return code;
+        return twinscreen::perform_setup();
+    }
+    if (o.uninstall) {
+        return twinscreen::perform_uninstall();
     }
     twinscreen::LogSink::instance().install(true); // also keep twinscreen.log
     if (o.list) {
@@ -141,7 +149,15 @@ int run_cli(int argc, char* argv[]) {
 
     twinscreen::HostServer server;
     std::string err;
-    if (!server.start(o.cfg, err)) {
+    HostConfig cfg = o.cfg;
+    // The key is never printed: pair from the window (QR or code).
+    const auto key = twinscreen::load_or_create_key(twinscreen::app_data_dir() / "pairing.key", err);
+    if (!key) {
+        std::cerr << "[host] " << err << "\n";
+        return 1;
+    }
+    cfg.key = *key;
+    if (!server.start(cfg, err)) {
         std::cerr << "[host] " << err << "\n";
         return 1;
     }
@@ -157,6 +173,9 @@ int run_cli(int argc, char* argv[]) {
 int main(int argc, char* argv[]) {
     // Per-monitor DPI awareness: DXGI and SendInput coordinates are physical pixels, and the GUI
     // renders sharp on scaled monitors.
+    // DLLs loaded at run time only from System32: the exe usually sits in Downloads.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    twinscreen::migrate_app_data();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     twinscreen::apply_process_tuning();
@@ -167,7 +186,7 @@ int main(int argc, char* argv[]) {
         if (argc > 1) {
             std::cerr << "[host] Error: " << ex.what() << "\n";
         } else {
-            MessageBoxA(nullptr, ex.what(), "TwinScreen", MB_ICONERROR);
+            MessageBoxA(nullptr, ex.what(), "SideGlass", MB_ICONERROR);
         }
         code = 1;
     }

@@ -1,0 +1,4 @@
+// Generado por CMake desde el archivo VERSION de la raíz (única fuente de versión).
+#pragma once
+
+#define SIDEGLASS_VERSION "@PROJECT_VERSION@"

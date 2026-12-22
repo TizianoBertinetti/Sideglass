@@ -1,5 +1,6 @@
 #include "discovery.hpp"
 #include "net_raii.hpp"
+#include "secure.hpp"
 
 #include <iphlpapi.h>
 
@@ -114,7 +115,7 @@ void DiscoveryBeacon::run(std::stop_token st) {
 
     std::vector<BoundSender> senders = build_senders();
 
-    // Listener socket on UDP :55100 to answer unicast "TWINSCREEN_PING" probes
+    // Listener socket on UDP :55100 to answer unicast "SIDEGLASS_PING" probes
     UniqueSocket responder(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
     if (responder) {
         const BOOL reuse = TRUE;
@@ -132,12 +133,14 @@ void DiscoveryBeacon::run(std::stop_token st) {
     }
 
     const std::string payload = std::format(
-        "TWINSCREEN|{}|{}|{}|{}|{}",
+        "SIDEGLASS|{}|{}|{}|{}|{}|{}|{}",
+        kProtocolVersion,
         info_.hostname,
         info_.stream_port,
         info_.width,
         info_.height,
-        info_.fps
+        info_.fps,
+        info_.key_id
     );
 
     std::cout << std::format(
@@ -195,7 +198,7 @@ void DiscoveryBeacon::run(std::stop_token st) {
                 );
                 if (n > 0) {
                     const std::string_view msg(recv_buf.data(), static_cast<size_t>(n));
-                    if (msg.starts_with("TWINSCREEN_PING")) {
+                    if (msg.starts_with("SIDEGLASS_PING")) {
                         sendto(
                             responder.get(),
                             payload.data(),

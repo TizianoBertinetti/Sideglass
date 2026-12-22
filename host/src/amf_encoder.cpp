@@ -131,8 +131,8 @@ bool AmfH264Encoder::init(ID3D11Device* device, const EncoderConfig& cfg, bool b
         if (cfg.intra_refresh) {
             const amf_int64 total_ctbs = ((cfg.width + 63) / 64) * ((cfg.height + 63) / 64);
             const amf_int64 frames = std::max<amf_int64>(1, cfg.fps / 2);
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT,
-                                  (total_ctbs + frames - 1) / frames);
+            intra_refresh_active_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT,
+                                                          (total_ctbs + frames - 1) / frames) == AMF_OK;
             encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, static_cast<amf_int64>(0));
             encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, static_cast<amf_int64>(0));
         } else {
@@ -184,7 +184,8 @@ bool AmfH264Encoder::init(ID3D11Device* device, const EncoderConfig& cfg, bool b
         if (cfg.intra_refresh) {
             const amf_int64 total_mbs = ((cfg.width + 15) / 16) * ((cfg.height + 15) / 16);
             const amf_int64 frames = std::max<amf_int64>(1, cfg.fps / 2);
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT, (total_mbs + frames - 1) / frames);
+            intra_refresh_active_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT,
+                                                          (total_mbs + frames - 1) / frames) == AMF_OK;
             encoder_->SetProperty(AMF_VIDEO_ENCODER_IDR_PERIOD, static_cast<amf_int64>(0));
         } else {
             encoder_->SetProperty(AMF_VIDEO_ENCODER_IDR_PERIOD, static_cast<amf_int64>(cfg.fps) * 10);

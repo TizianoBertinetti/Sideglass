@@ -8,6 +8,10 @@ data class HostEndpoint(
     val height: Int = 1200,
     val fps: Int = 60,
     val lastSeenMs: Long = System.currentTimeMillis(),
+    /** Public id of the PC's pairing key ("" = unknown: manual or USB). */
+    val keyId: String = "",
+    /** False for a PC that still announces itself with the old, unencrypted protocol. */
+    val compatible: Boolean = true,
 )
 
 data class StreamStats(
