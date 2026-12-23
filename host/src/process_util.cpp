@@ -48,9 +48,12 @@ bool create_with_handles(const std::wstring& exe, const std::wstring& args, HAND
     si.StartupInfo.hStdError = out;
     si.lpAttributeList = attrs;
 
+    // Not our folder: the adb server stays running and would keep it in use (nobody could move or replace it).
+    wchar_t cwd[MAX_PATH]{};
+    GetSystemDirectoryW(cwd, MAX_PATH);
     std::wstring cmd = L"\"" + exe + L"\" " + args;
     const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                                   CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                   CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, cwd,
                                    &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(attrs);
     return ok != FALSE;

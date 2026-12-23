@@ -11,6 +11,7 @@
 #include "process_util.hpp"
 #include "qr.hpp"
 #include "system_setup.hpp"
+#include "tour.hpp"
 #include "update_check.hpp"
 #include "updater.hpp"
 #include "version.hpp"
@@ -24,6 +25,7 @@
 #include <d3d11.h>
 
 #include "imgui.h"
+#include "imgui_internal.h" // BringWindowToDisplayFront
 #include "backends/imgui_impl_dx11.h"
 #include "backends/imgui_impl_win32.h"
 
@@ -78,6 +80,7 @@ struct Settings {
     int tablet_max_h = 0;
     int tablet_max_blocks = 0;
     bool check_updates = true;
+    bool tour_done = false; // the guided tour opens by itself until it is finished or closed
     Key key{};            // pairing key: lives in pairing.key (DPAPI), never in settings.ini
 };
 
@@ -136,7 +139,9 @@ Settings load_settings() {
         else if (k == "tablet_max_h") s.tablet_max_h = std::clamp(v, 0, 16384);
         else if (k == "tablet_max_blocks") s.tablet_max_blocks = std::clamp(v, 0, 1'000'000);
         else if (k == "check_updates") s.check_updates = v != 0;
+        else if (k == "tour_done") s.tour_done = v != 0;
     }
+    if (s.tablet_w_mm > 0) s.tour_done = true; // a tablet already connected once: no need
     return s;
 }
 
@@ -147,7 +152,8 @@ void save_settings(const Settings& s) {
       << "\nauto_usb=" << (s.auto_usb ? 1 : 0) << "\nautostart=" << (s.autostart ? 1 : 0)
       << "\ntheme=" << s.theme << "\ntablet_w_mm=" << s.tablet_w_mm << "\ntablet_h_mm=" << s.tablet_h_mm
       << "\ntablet_max_w=" << s.tablet_max_w << "\ntablet_max_h=" << s.tablet_max_h
-      << "\ntablet_max_blocks=" << s.tablet_max_blocks << "\ncheck_updates=" << (s.check_updates ? 1 : 0) << "\n";
+      << "\ntablet_max_blocks=" << s.tablet_max_blocks << "\ncheck_updates=" << (s.check_updates ? 1 : 0)
+      << "\ntour_done=" << (s.tour_done ? 1 : 0) << "\n";
 }
 
 HostConfig to_config(const Settings& s) {
@@ -209,6 +215,8 @@ struct Shared {
     bool watch_now = false;
 
     std::optional<std::filesystem::path> adb_path;
+    bool find_adb = false;                    // just downloaded: look now
+    std::optional<WirelessPair> wireless_pair; // QR on screen, waiting for a tablet to read it
     std::vector<AdbDevice> devices;
     std::map<std::string, bool> app_installed;
     std::set<std::string> prepared; // USB devices with tunnel + app launched for this server run
@@ -257,7 +265,14 @@ void watcher_loop(Shared& sh) {
     }
     for (unsigned tick = 0;; ++tick) {
         // adb may be installed while the window is open: look again every ~15 s until found.
-        if (!adb && tick % 10 == 0) {
+        bool find_now = false;
+        std::optional<WirelessPair> code;
+        {
+            std::lock_guard lock(sh.mtx);
+            find_now = std::exchange(sh.find_adb, false);
+            code = sh.wireless_pair;
+        }
+        if (!adb && (find_now || tick % 10 == 0)) {
             if (auto p = Adb::find()) adb.emplace(*p);
             std::lock_guard lock(sh.mtx);
             sh.adb_path = adb ? std::optional(adb->path()) : std::nullopt;
@@ -270,6 +285,7 @@ void watcher_loop(Shared& sh) {
         auto vdd = query_virtual_display();
         auto displays = enumerate_displays();
         std::vector<AdbDevice> devs;
+        if (adb && code) adb->pair_wireless(*code);
         if (adb) devs = adb->devices();
 
         bool running = false, auto_usb = false;
@@ -304,6 +320,10 @@ void watcher_loop(Shared& sh) {
             if (running && auto_usb && !prepared.contains(d.serial) && installed[d.serial]) {
                 std::string err;
                 const auto version = adb->app_version(d.serial);
+                if (version == SIDEGLASS_VERSION) { // already on the tablet: the copy on the PC is not needed
+                    std::error_code ec;
+                    std::filesystem::remove(local_apk(), ec);
+                }
                 const bool paired = adb->pair(d.serial, pair_uri);
                 const bool ok = adb->reverse(d.serial, kDefaultStreamPort, err) &&
                                 adb->launch_app(d.serial, kDefaultStreamPort, err);
@@ -733,6 +753,7 @@ public:
     Panel(Shared& sh, HostServer& server, Settings& settings, Fonts fonts)
         : sh_(sh), server_(server), settings_(settings), fonts_(fonts), palette_(resolve_palette(settings.theme)) {
         ips_ = local_ipv4_addresses();
+        if (!settings_.tour_done) tour_ = TourStep::Ask;
     }
 
     const Palette& palette() const { return palette_; }
@@ -816,6 +837,7 @@ public:
             if (hist_count_ < kHist) ++hist_count_;
         }
 
+        update_tour(st, s);
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->WorkPos);
         ImGui::SetNextWindowSize(vp->WorkSize);
@@ -854,6 +876,7 @@ public:
         }
         ImGui::PopFont();
         ImGui::End();
+        draw_tour(st, s);
     }
 
     // Deferred restart requested from a worker (resolution change) or a button.
@@ -1209,6 +1232,7 @@ private:
         const ImVec2 b1(p.x + w, p.y + h - dp(2));
         ImGui::SetCursorScreenPos(b0);
         const bool clicked = ImGui::InvisibleButton("##primary", ImVec2(b1.x - b0.x, b1.y - b0.y));
+        tour_mark(TourStep::Start);
         const bool hov = ImGui::IsItemHovered();
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         const ImVec4 fg = stopped ? palette_.on_accent : palette_.danger;
@@ -1453,6 +1477,7 @@ private:
             dl->AddLine(ImVec2(cr.x - rl, cr.y), ImVec2(cr.x + rl + 1, cr.y), reg, 1.0f);
             dl->AddLine(ImVec2(cr.x, cr.y - rl), ImVec2(cr.x, cr.y + rl + 1), reg, 1.0f);
         }
+        if (tour_ == TourStep::Place) tour_hole_ = TourBox{p0.x - dp(3), p0.y - dp(3), w + dp(6), h + dp(6)};
         label(dl, ImVec2(p0.x + dp(26), p0.y + dp(8)), "DISPOSICIÓN DE PANTALLAS", u32(palette_.muted));
 
         const bool glass_live = std::any_of(s.displays.begin(), s.displays.end(), [](const DisplayInfo& d) { return d.is_virtual; });
@@ -1793,6 +1818,7 @@ private:
         const ImVec2 p = ImGui::GetCursorScreenPos();
         ImGui::PushID(idx);
         const bool clicked = ImGui::InvisibleButton("##sec", ImVec2(w, h));
+        if (idx == kTabletSection) tour_mark(TourStep::OpenTablet);
         const bool hov = ImGui::IsItemHovered();
         ImGui::PopID();
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -2055,6 +2081,27 @@ private:
             sh_.set_notice("IP copiada: " + ips_.front(), false);
         }
         draw_pairing();
+        ImGui::Dummy(ImVec2(0, dp(6)));
+        if (ImGui::Button("Ver la visita guiada")) go_tour(TourStep::Ask);
+    }
+
+    // Always black on white with a quiet zone, in both themes, so the camera reads it.
+    static void draw_qr(const std::string& text, float max_side) {
+        const auto code = qr::encode(text);
+        if (!code) return;
+        const float cell = std::floor(std::max(2.0f, max_side / static_cast<float>(code->size + 8)));
+        const float side = cell * static_cast<float>(code->size + 8);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        auto* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + side, p.y + side), IM_COL32_WHITE);
+        for (int y = 0; y < code->size; ++y) {
+            for (int x = 0; x < code->size; ++x) {
+                if (!code->dark(x, y)) continue;
+                const ImVec2 a(p.x + (x + 4) * cell, p.y + (y + 4) * cell);
+                dl->AddRectFilled(a, ImVec2(a.x + cell, a.y + cell), IM_COL32_BLACK);
+            }
+        }
+        ImGui::Dummy(ImVec2(side, side));
     }
 
     // QR and manual code. Hidden until asked for: whoever sees them can connect.
@@ -2065,25 +2112,11 @@ private:
         if (ImGui::Button(show_pairing_ ? "Ocultar QR y código" : "Emparejar por Wi-Fi (mostrar QR)")) {
             show_pairing_ = !show_pairing_;
         }
+        tour_mark(TourStep::ShowQr);
         if (!show_pairing_) return;
 
-        const std::string uri = pairing_uri(settings_.key, get_local_hostname());
-        if (const auto code = qr::encode(uri)) {
-            // Always black on white with a quiet zone, in both themes, so the camera reads it.
-            const float cell = std::floor(std::max(2.0f, dp(220) / static_cast<float>(code->size + 8)));
-            const float side = cell * static_cast<float>(code->size + 8);
-            const ImVec2 p = ImGui::GetCursorScreenPos();
-            auto* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(p, ImVec2(p.x + side, p.y + side), IM_COL32_WHITE);
-            for (int y = 0; y < code->size; ++y) {
-                for (int x = 0; x < code->size; ++x) {
-                    if (!code->dark(x, y)) continue;
-                    const ImVec2 a(p.x + (x + 4) * cell, p.y + (y + 4) * cell);
-                    dl->AddRectFilled(a, ImVec2(a.x + cell, a.y + cell), IM_COL32_BLACK);
-                }
-            }
-            ImGui::Dummy(ImVec2(side, side));
-        }
+        draw_qr(pairing_uri(settings_.key, get_local_hostname()), dp(220));
+        tour_mark(TourStep::ScanQr);
         dim_text("En la app: Emparejar con QR. Sin cámara, escribí este código:");
         const std::string manual = pairing_code(settings_.key);
         ImGui::PushFont(fonts_.mono, 13.0f);
@@ -2129,8 +2162,10 @@ private:
         return std::filesystem::exists(local_apk(), ec);
     }
 
-    void install_apk(const std::string& serial, const std::filesystem::path& adb_path) {
-        post_task("Instalando la app (si la tablet pregunta, tocá Instalar)", [this, serial, adb_path] {
+    // Over the cable or wireless debugging. Once installed, the copy on the PC is not needed anymore.
+    void install_apk(const std::string& serial, const std::filesystem::path& adb_path, bool wireless = false) {
+        const std::string uri = wireless ? pairing_uri(settings_.key, get_local_hostname()) : "";
+        post_task("Instalando la app (si la tablet pregunta, tocá Instalar)", [this, serial, adb_path, uri] {
             const std::filesystem::path apk = local_apk();
             if (std::string err; !apk_available() && !download_apk(err)) {
                 sh_.set_notice("App de Android: " + err, true);
@@ -2145,6 +2180,11 @@ private:
                 sh_.prepared.erase(serial);      // and open it if the server is running
             }
             if (ok) {
+                std::error_code ec;
+                std::filesystem::remove(apk, ec);
+                // The cable hands over the key when it opens the app; without it, now is the chance.
+                if (!uri.empty()) tour_paired_ = adb.pair(serial, uri);
+                tour_installed_ = true;
                 sh_.set_notice("App instalada en la tablet.", false);
             } else if (out.find("USER_RESTRICTED") != std::string::npos) {
                 sh_.set_notice("La tablet bloqueó la instalación: confirmá en la tablet (o activá "
@@ -2199,6 +2239,7 @@ private:
         ImGui::BeginDisabled(is_busy);
         const bool clicked = s.needs_setup() ? primary_button("Configurar Windows (administrador)")
                                              : ImGui::Button("Reparar configuración (administrador)");
+        tour_mark(TourStep::Setup);
         ImGui::EndDisabled();
         if (clicked) {
             post_task("Configurando Windows (aceptá el aviso de administrador)", [this] {
@@ -2290,7 +2331,7 @@ private:
                 else sh_.set_notice("Copia borrada. La app de la tablet sigue instalada.", false);
             }
             ImGui::EndDisabled();
-            dim_text("Si ya la instalaste no hace falta. Vuelve con cada versión nueva o al tocar Instalar app.");
+            dim_text("Se borra sola al instalarla. Vuelve con cada versión nueva o al tocar Instalar app.");
         }
 
         ImGui::Dummy(ImVec2(0, dp(6)));
@@ -2317,10 +2358,316 @@ private:
         }
     }
 
+    // --- Guided tour: dims the window and leaves a hole over the real control to press ---------
+    static constexpr int kTabletSection = 1;
+    static constexpr int kSystemSection = 3;
+
+    void go_tour(std::optional<TourStep> step) {
+        tour_ = step;
+        tour_since_ = Clock::now();
+        tour_installed_ = false;
+        if (step == TourStep::Ask) tour_paired_ = false;
+        if (step == TourStep::Setup) open_section_ = kSystemSection;
+        std::optional<WirelessPair> code;
+        if (step == TourStep::Wireless) {
+            std::array<uint8_t, 12> raw{};
+            if (random_bytes(raw)) {
+                const std::string h = hex(raw);
+                code = WirelessPair{"sideglass-" + h.substr(0, 8), h.substr(8)};
+            }
+        }
+        tour_wifi_qr_ = code ? code->qr() : "";
+        {
+            std::lock_guard lock(sh_.mtx);
+            sh_.wireless_pair = code;
+        }
+        if (!step && !settings_.tour_done) {
+            settings_.tour_done = true;
+            save_settings(settings_);
+        }
+    }
+
+    void update_tour(const LiveStats& st, const Snap& s) {
+        tour_hole_.reset();
+        if (!tour_) return;
+        if ((*tour_ == TourStep::Usb || *tour_ == TourStep::Wireless) && tour_installed_) {
+            go_tour(TourStep::Setup);
+        }
+        const TourSeen seen{.needs_setup = s.needs_setup(),
+                            .running = st.state != LiveStats::State::Stopped,
+                            .streaming = st.state == LiveStats::State::Streaming,
+                            .tablet_open = open_section_ == kTabletSection,
+                            .pairing_shown = show_pairing_};
+        if (const auto next = tour_advance(*tour_, seen)) go_tour(next);
+    }
+
+    // The tablet that will connect by itself over the cable, with the app already installed.
+    static const AdbDevice* cable_ready(const Snap& s) {
+        const AdbDevice* usb = s.usb();
+        const auto it = usb ? s.installed.find(usb->serial) : s.installed.end();
+        return it != s.installed.end() && it->second ? usb : nullptr;
+    }
+
+    // Call right after the control that `step` points at.
+    void tour_mark(TourStep step) {
+        if (tour_ != step) return;
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        const float top = ImGui::GetWindowPos().y, bottom = top + ImGui::GetWindowHeight();
+        if (a.y < top || b.y > bottom) {
+            ImGui::SetScrollFromPosY((a.y + b.y) * 0.5f - top, 0.5f);
+            animating_ = true; // draw the scrolled frame right away
+        }
+        const float m = dp(4);
+        const float y0 = std::max(a.y - m, top), y1 = std::min(b.y + m, bottom);
+        if (y1 - y0 > dp(12)) tour_hole_ = TourBox{a.x - m, y0, b.x - a.x + m * 2, y1 - y0};
+    }
+
+    void draw_tour(const LiveStats& st, const Snap& s) {
+        if (!tour_) return;
+        // Over the cable there is nothing to press: the app opens by itself.
+        const bool by_cable = cable_ready(s) && settings_.auto_usb;
+        if (tour_number(*tour_) == tour_number(TourStep::OpenTablet) && (by_cable || tour_paired_)) tour_hole_.reset();
+
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float vw = vp->WorkSize.x, vh = vp->WorkSize.y;
+        constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                            ImGuiWindowFlags_NoNav;
+        // Four panels around the hole: they keep the clicks, so nothing else is pressed by accident.
+        const TourBox h = tour_hole_.value_or(TourBox{0, vh, 0, 0});
+        const float hx = std::clamp(h.x, 0.0f, vw), hr = std::clamp(h.x + h.w, hx, vw);
+        const std::array<TourBox, 4> shades = {{{0, 0, vw, h.y},
+                                                {0, h.y + h.h, vw, vh - h.y - h.h},
+                                                {0, h.y, hx, h.h},
+                                                {hr, h.y, vw - hr, h.h}}};
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, palette_.is_dark ? 0.68f : 0.5f));
+        for (int i = 0; i < 4; ++i) {
+            const TourBox& r = shades[static_cast<size_t>(i)];
+            if (r.w < 1 || r.h < 1) continue;
+            ImGui::SetNextWindowPos(ImVec2(r.x, r.y));
+            ImGui::SetNextWindowSize(ImVec2(r.w, r.h));
+            ImGui::Begin(std::format("##shade{}", i).c_str(), nullptr, kFlags);
+            ImGui::End();
+        }
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(3);
+        if (tour_hole_) {
+            ImGui::GetForegroundDrawList()->AddRect(ImVec2(h.x, h.y), ImVec2(h.x + h.w, h.y + h.h), u32(palette_.accent),
+                                                    dp(5), 0, dp(2.5f));
+        }
+
+        const float gap = dp(12);
+        const float cw = std::min(dp(400), vw - gap * 2);
+        const TourBox at = tour_card_place(tour_hole_, cw, tour_card_h_ > 0 ? tour_card_h_ : dp(240), vw, vh, gap);
+        ImGui::SetNextWindowPos(ImVec2(at.x, at.y));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, vh - gap * 2));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(18), dp(14)));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, dp(8));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, palette_.surface);
+        ImGui::PushStyleColor(ImGuiCol_Border, palette_.border);
+        ImGui::Begin("##tour", nullptr, (kFlags & ~ImGuiWindowFlags_NoScrollbar) | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow()); // pressing a panel would cover it
+        ImGui::PushFont(fonts_.body, 0.0f);
+        draw_tour_card(st, s, by_cable);
+        ImGui::PopFont();
+        const float height = ImGui::GetWindowHeight();
+        if (std::abs(height - tour_card_h_) > 0.5f) animating_ = true; // place it again with its real height
+        tour_card_h_ = height;
+        ImGui::End();
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(3);
+    }
+
+    void tour_title(const char* text) {
+        ImGui::PushFont(fonts_.body, 20.0f);
+        ImGui::TextWrapped("%s", text);
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, dp(2)));
+    }
+
+    void draw_tour_card(const LiveStats& st, const Snap& s, bool by_cable) {
+        const TourStep step = *tour_;
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        label(ImGui::GetWindowDrawList(), ImVec2(p.x, p.y + dp(8)),
+              std::format("PASO {} DE {}", tour_number(step), kTourSteps), u32(palette_.muted));
+        const float exit_w = ImGui::CalcTextSize("Salir").x + ImGui::GetStyle().FramePadding.x * 2;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - exit_w);
+        if (ImGui::Button("Salir")) {
+            show_pairing_ = false;
+            go_tour(std::nullopt);
+            return;
+        }
+        const float full = ImGui::GetContentRegionAvail().x;
+        bool can_skip = true;
+        switch (step) {
+            case TourStep::Ask:
+                can_skip = false;
+                tour_title("¿Ya tenés SideGlass en la tablet?");
+                if (colored_button("Sí, ya la tengo", palette_.accent, palette_.accent_hi, palette_.accent,
+                                   ImVec2(full, 0), palette_.on_accent)) {
+                    go_tour(TourStep::Setup);
+                }
+                ImGui::TextWrapped("Si todavía no, elegí cómo instalarla:");
+                if (ImGui::Button("Con el cable USB", ImVec2(full, 0))) go_tour(TourStep::Usb);
+                if (ImGui::Button("Sin cable (Android 11 o más nuevo)", ImVec2(full, 0))) go_tour(TourStep::Wireless);
+                if (ImGui::Button("Bajarla yo desde la tablet", ImVec2(full, 0))) go_tour(TourStep::Link);
+                break;
+            case TourStep::Usb:
+            case TourStep::Wireless:
+                can_skip = false;
+                draw_tour_install(s, step == TourStep::Wireless);
+                break;
+            case TourStep::Link: {
+                can_skip = false;
+                tour_title("Bajarla desde la tablet");
+                ImGui::TextWrapped("Escaneá el código con la cámara, bajá el archivo que termina en .apk y abrilo. Si "
+                                   "Android pregunta, permití instalar desde tu navegador.");
+                const std::string url = narrow(kReleasesUrl);
+                draw_qr(url, dp(180));
+                if (primary_button("Ya la instalé")) {
+                    std::error_code ec;
+                    std::filesystem::remove(local_apk(), ec);
+                    go_tour(TourStep::Setup);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Copiar el link")) ImGui::SetClipboardText(url.c_str());
+                ImGui::SameLine();
+                if (ImGui::Button("Volver")) go_tour(TourStep::Ask);
+                break;
+            }
+            case TourStep::Setup:
+                tour_title("Prepará Windows");
+                ImGui::TextWrapped("Falta el monitor virtual o el permiso del firewall. Tocá «Configurar Windows» y "
+                                   "aceptá el aviso de administrador. Se hace una sola vez.");
+                break;
+            case TourStep::Start:
+                tour_title("Empezá a transmitir");
+                ImGui::TextWrapped("Tocá INICIAR.");
+                break;
+            case TourStep::OpenTablet:
+            case TourStep::ShowQr:
+            case TourStep::ScanQr:
+                tour_title("Conectá la tablet");
+                if (by_cable) {
+                    ImGui::TextWrapped("Está conectada por cable: la app se abre sola en la tablet. Desbloqueá la "
+                                       "pantalla para verla.");
+                } else if (tour_paired_) {
+                    ImGui::TextWrapped("Ya quedó emparejada: abrí SideGlass en la tablet y elegí esta PC en la lista.");
+                } else if (step == TourStep::OpenTablet) {
+                    ImGui::TextWrapped("Con el cable USB se conecta sola. Por Wi-Fi, tocá la sección TABLET.");
+                } else if (step == TourStep::ShowQr) {
+                    ImGui::TextWrapped("Tocá «Emparejar por Wi-Fi (mostrar QR)».");
+                } else {
+                    ImGui::TextWrapped("Abrí SideGlass en la tablet, tocá «Escanear QR» y apuntá a este código. Después "
+                                       "elegí esta PC en la lista.");
+                }
+                if (s.public_network && !by_cable) {
+                    status_line(palette_.warn, "Windows marca esta red como pública y bloquea la conexión. Si es la "
+                                               "tuya, cambiala a privada en Configuración > Red e Internet.");
+                }
+                break;
+            case TourStep::Place:
+                can_skip = false;
+                if (st.state == LiveStats::State::Streaming) {
+                    tour_title("Listo: la tablet es tu segunda pantalla");
+                    ImGui::TextWrapped("En este dibujo, arrastrá la tablet al lado donde la tenés en el escritorio. Para "
+                                       "usarla, llevá una ventana hacia ese lado.");
+                } else {
+                    tour_title("Cuando la tablet se conecte");
+                    ImGui::TextWrapped("Va a aparecer en este dibujo: arrastrala al lado donde la tenés en el escritorio.");
+                }
+                if (primary_button("Terminar")) go_tour(std::nullopt);
+                dim_text("La visita queda en la sección TABLET, abajo de todo.");
+                break;
+        }
+        if (can_skip && ImGui::Button("Saltar este paso")) go_tour(tour_skip(step));
+    }
+
+    void draw_tour_install(const Snap& s, bool wireless) {
+        tour_title(wireless ? "Instalar sin cable" : "Instalar con el cable");
+        if (!s.busy.empty()) {
+            status_line(palette_.accent, s.busy + "…");
+            return;
+        }
+        const auto back = [&] {
+            if (ImGui::Button("Volver")) go_tour(TourStep::Ask);
+        };
+        const auto error = [&] {
+            if (s.notice_error && s.notice_at > tour_since_) status_line(palette_.danger, s.notice, &palette_.danger);
+        };
+        if (!s.adb_path) {
+            ImGui::TextWrapped("Para instalar desde la PC hace falta adb, una herramienta de Google que esta PC no tiene. "
+                               "Pesa unos 8 MB. Al bajarla aceptás los términos del SDK de Android.");
+            error();
+            if (primary_button("Bajarla de Google")) {
+                post_task("Bajando adb de Google", [this] {
+                    std::string err;
+                    if (!download_adb(err)) {
+                        sh_.set_notice("adb: " + err, true);
+                        return;
+                    }
+                    std::lock_guard lock(sh_.mtx);
+                    sh_.find_adb = sh_.watch_now = true;
+                    sh_.cv.notify_all();
+                });
+            }
+            ImGui::SameLine();
+            back();
+            return;
+        }
+        std::vector<const AdbDevice*> ready;
+        bool waiting_ok = false;
+        for (const auto& d : s.devices) {
+            if (d.usb == wireless) continue;
+            if (d.state == "device") ready.push_back(&d);
+            else waiting_ok |= d.state == "unauthorized";
+        }
+        if (ready.empty()) {
+            ImGui::TextWrapped("%s", wireless
+                ? "1. En la tablet: Ajustes, Acerca de la tablet, y tocá siete veces «Número de compilación» (en Xiaomi, "
+                  "«Versión del SO»).\n2. En Opciones de desarrollador, activá «Depuración inalámbrica» y entrá ahí.\n"
+                  "3. Tocá «Vincular dispositivo con código QR» y apuntá a este código."
+                : "1. En la tablet: Ajustes, Acerca de la tablet, y tocá siete veces «Número de compilación» (en Xiaomi, "
+                  "«Versión del SO»).\n2. En Opciones de desarrollador, activá «Depuración USB».\n3. Conectá el cable.");
+            if (wireless && !tour_wifi_qr_.empty()) draw_qr(tour_wifi_qr_, dp(180));
+            if (waiting_ok) status_line(palette_.warn, "Aceptá «Permitir depuración USB» en la pantalla de la tablet.");
+            else status_line(palette_.muted, "Esperando a la tablet…");
+        } else {
+            status_line(palette_.ok, "Tablet encontrada.");
+        }
+        error();
+        for (const AdbDevice* d : ready) {
+            const auto it = s.installed.find(d->serial);
+            const std::string name = d->model.empty() ? d->serial : d->model;
+            ImGui::PushID(d->serial.c_str());
+            if (it != s.installed.end() && it->second) {
+                status_line(palette_.ok, "Ya está instalada en " + name + ".");
+                if (primary_button("Seguir")) go_tour(TourStep::Setup);
+                ImGui::SameLine();
+                if (ImGui::Button("Instalarla de nuevo")) install_apk(d->serial, *s.adb_path, wireless);
+            } else if (primary_button(("Instalar en " + name).c_str())) {
+                install_apk(d->serial, *s.adb_path, wireless);
+            }
+            ImGui::PopID();
+        }
+        back();
+    }
+
     Shared& sh_;
     HostServer& server_;
     Settings& settings_;
     Fonts fonts_;
+    std::optional<TourStep> tour_;
+    std::optional<TourBox> tour_hole_; // what the tour points at, measured in the current frame
+    float tour_card_h_ = 0;
+    Clock::time_point tour_since_{};
+    std::string tour_wifi_qr_;
+    std::atomic<bool> tour_installed_{false};
+    std::atomic<bool> tour_paired_{false};
     std::vector<std::string> ips_;
     std::deque<std::string> log_;
     uint64_t log_seq_ = 0;

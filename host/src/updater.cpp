@@ -98,6 +98,24 @@ bool download_apk(std::string& err) {
     return replace_files({{work.path / name, local_apk()}}, err);
 }
 
+bool download_adb(std::string& err) {
+    const auto dir = app_data_dir();
+    const auto zip = dir / L"platform-tools.zip";
+    const bool ok =
+        run_process(system32(L"curl.exe"),
+                    std::format(L"-q -fsSL --proto =https --connect-timeout 15 --max-time 300 -o \"{}\" "
+                                L"https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
+                                zip.wstring()),
+                    310'000)
+            .ok() &&
+        run_process(system32(L"tar.exe"), std::format(L"-xf \"{}\" -C \"{}\"", zip.wstring(), dir.wstring()), 60'000).ok();
+    std::error_code ec;
+    fs::remove(zip, ec);
+    if (ok && fs::exists(dir / L"platform-tools" / L"adb.exe", ec)) return true;
+    err = "no se pudo bajar adb (¿hay internet?).";
+    return false;
+}
+
 bool install_update(const std::string& version, std::string& err) {
     const WorkDir work;
     if (!work.ok) {

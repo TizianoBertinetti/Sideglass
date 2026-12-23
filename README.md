@@ -17,7 +17,7 @@ Todo se maneja desde un solo programa, `SideGlass.exe`, que instala la app para 
 
 - **PC:** Windows 10 u 11 de 64 bits. Se probó con una GPU AMD (Ryzen 5 5600G). El soporte para NVIDIA (driver 471.41 o posterior) e Intel está programado, pero **todavía no se probó** en esas placas; si NVENC no arranca, usa Media Foundation.
 - **Tablet o teléfono:** Android 8 o posterior. Se usó en una Redmi Pad SE (Android 15); **no se probó en otros equipos**.
-- **Por USB:** [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (`adb`) y la Depuración USB activada. SideGlass no los incluye: busca `adb` en `adb\adb.exe` junto al exe, en el SDK de Android y en el `PATH`.
+- **Por USB:** [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (`adb`) y la Depuración USB activada. SideGlass no los incluye: si faltan, la visita guiada ofrece bajarlos de Google. Busca `adb` en `adb\adb.exe` junto al exe, en el SDK de Android y en el `PATH`.
 - **Por Wi-Fi:** la PC y la tablet en la misma red, marcada como **privada** en Windows.
 
 ## Descargar e instalar
@@ -41,6 +41,7 @@ Todavía no hay una release publicada; la versión actual del código es la 0.5.
 
 ### La app en la tablet
 
+- **Con la visita guiada:** al abrir SideGlass por primera vez pregunta si ya tenés la app y, si no, la instala por cable, por depuración inalámbrica (Android 11 o más nuevo) o te da el link. Después marca en la ventana qué tocar. Se repite desde **Tablet → Ver la visita guiada**.
 - **Por USB (recomendado):** conectá el cable, aceptá «Permitir depuración USB» y en la sección **Tablet** tocá **Instalar app**. El emparejamiento es automático. HyperOS/MIUI puede pedir confirmar la instalación o activar «Instalar vía USB».
 - **Sin cable:** bajá el APK de la misma release, abrilo en la tablet y permití instalar apps de origen desconocido para el navegador o el gestor de archivos que uses.
 

@@ -71,7 +71,8 @@ std::optional<std::string> query_server_devices() {
 std::optional<std::filesystem::path> Adb::find() {
     std::error_code ec;
     const auto dir = exe_path().parent_path();
-    for (const auto& p : {dir / L"adb" / L"adb.exe", dir / L"platform-tools" / L"adb.exe"}) {
+    for (const auto& p : {dir / L"adb" / L"adb.exe", dir / L"platform-tools" / L"adb.exe",
+                          app_data_dir() / L"platform-tools" / L"adb.exe"}) {
         if (std::filesystem::exists(p, ec)) return p;
     }
     wchar_t* local = nullptr;
@@ -149,6 +150,12 @@ std::vector<AdbDevice> Adb::devices() {
         out.push_back(std::move(d));
     }
     return out;
+}
+
+bool Adb::pair_wireless(const WirelessPair& code) {
+    const auto services = run({}, L"mdns services", 8000);
+    const auto addr = services.ok() ? code.address(services.output) : std::nullopt;
+    return addr && run({}, L"pair " + widen(*addr) + L" " + widen(code.password), 20000).ok();
 }
 
 bool Adb::reverse(const std::string& serial, uint16_t port, std::string& err) {

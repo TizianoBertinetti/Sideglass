@@ -1,6 +1,7 @@
 #pragma once
 
 #include "process_util.hpp"
+#include "tour.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -20,13 +21,16 @@ struct AdbDevice {
 // Minimal adb client (Android SDK platform-tools) for USB mode: tunnel, launch and install the app.
 class Adb {
 public:
-    // Looks next to the exe (adb\adb.exe or adb.exe), in the Android SDK and on PATH.
+    // Looks next to the exe (adb\adb.exe or adb.exe), where the app downloads it, in the Android SDK and on PATH.
     static std::optional<std::filesystem::path> find();
 
     explicit Adb(std::filesystem::path exe);
     [[nodiscard]] const std::filesystem::path& path() const { return exe_; }
 
     std::vector<AdbDevice> devices();
+    // If a tablet already read the QR of `code`, pairs with it (Android 11+). It then connects by itself
+    // and shows up in devices().
+    bool pair_wireless(const WirelessPair& code);
     // Tablet 127.0.0.1:port -> PC 127.0.0.1:port over the USB cable.
     bool reverse(const std::string& serial, uint16_t port, std::string& err);
     void remove_reverse(const std::string& serial, uint16_t port);

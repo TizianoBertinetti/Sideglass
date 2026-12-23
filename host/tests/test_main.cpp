@@ -9,6 +9,7 @@
 #include "protocol.hpp"
 #include "qr.hpp"
 #include "secure.hpp"
+#include "tour.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -600,6 +601,35 @@ void test_frame_pacing() {
     CHECK(idle.fps > 13 && idle.fps < 15);
 }
 
+void test_tour() {
+    using enum TourStep;
+    CHECK(tour_advance(Setup, {.needs_setup = true}) == std::nullopt);
+    CHECK(tour_advance(Setup, {}) == Start);
+    CHECK(tour_advance(Start, {}) == std::nullopt);
+    CHECK(tour_advance(Start, {.running = true}) == OpenTablet);
+    CHECK(tour_advance(OpenTablet, {.running = true}) == std::nullopt);
+    CHECK(tour_advance(OpenTablet, {.running = true, .tablet_open = true}) == ShowQr);
+    CHECK(tour_advance(ShowQr, {.running = true, .tablet_open = true, .pairing_shown = true}) == ScanQr);
+    CHECK(tour_advance(ScanQr, {.running = true, .pairing_shown = true}) == OpenTablet);
+    CHECK(tour_advance(ScanQr, {.running = true, .streaming = true}) == Place);
+    // Instalando no se salta sola aunque ya haya una tablet en vivo
+    CHECK(tour_advance(Usb, {.running = true, .streaming = true}) == std::nullopt);
+
+    const WirelessPair code{"sideglass-1a2b", "clave"};
+    CHECK(code.qr() == "WIFI:T:ADB;S:sideglass-1a2b;P:clave;;");
+    CHECK(code.address("List of discovered mdns services\r\nadb-X\t_adb-tls-connect._tcp\t10.0.0.2:1\r\n"
+                       "sideglass-1a2b\t_adb-tls-pairing._tcp\t10.0.0.4:3\r\n") == "10.0.0.4:3");
+    CHECK(!code.address("otro\t_adb-tls-pairing._tcp\t10.0.0.4:3\n"));
+    CHECK(!code.address("sideglass-1a2b\t_adb-tls-pairing._tcp\t10.0.0.4:3&calc\n"));
+
+    for (const float y : {0.0f, 100.0f, 400.0f, 720.0f}) {
+        const TourBox hole{560, y, 140, 34};
+        const TourBox c = tour_card_place(hole, 400, 220, 720, 800, 12);
+        CHECK(c.x >= 0 && c.x + c.w <= 720 && c.y >= 0 && c.y + c.h <= 800);
+        CHECK(c.y >= hole.y + hole.h || c.y + c.h <= hole.y);
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -630,6 +660,7 @@ int main(int argc, char* argv[]) {
     test_data_dir_migration();
     test_frame_pacing();
     test_update_files();
+    test_tour();
     if (g_failures == 0) std::cout << "OK\n";
     return g_failures == 0 ? 0 : 1;
 }
