@@ -9,6 +9,7 @@ namespace twinscreen {
 
 struct DisplayInfo {
     int index = 0;                 // Matches FFmpeg ddagrab output_idx
+    std::string id;                // monitor device path: survives reordering, unlike index
     std::string device_name;       // e.g. "\\.\DISPLAY1"
     std::string adapter_name;      // e.g. "AMD Radeon(TM) Graphics" or "Virtual Display Driver"
     std::string monitor_name;      // e.g. "Generic PnP Monitor" / "VDD"
@@ -29,11 +30,12 @@ struct DisplayInfo {
 std::vector<DisplayInfo> enumerate_displays();
 
 // Selects a display:
-// - If requested_index is set, returns that exact display if found.
+// - If requested_id or requested_index is set, returns that exact display if found.
 // - Otherwise (auto), prefers Virtual Display > Secondary display > Primary display.
 std::optional<DisplayInfo> pick_best_display(
     const std::vector<DisplayInfo>& displays,
-    std::optional<int> requested_index
+    std::optional<int> requested_index,
+    const std::string& requested_id = {}
 );
 
 void print_displays(const std::vector<DisplayInfo>& displays);

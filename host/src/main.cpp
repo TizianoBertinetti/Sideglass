@@ -62,7 +62,7 @@ void print_usage() {
         "  --width/--height <px>    Tamano del stream (default: nativo, ajustado al decoder de la tablet)\n"
         "  --fps <n>                Cuadros por segundo (default 60)\n"
         "  --bitrate <rate>         Bitrate maximo, ej. 20M (default 20M)\n"
-        "  --encoder <auto|amf|mf>  Codificador\n"
+        "  --encoder <auto|amf|nvenc|mf>  Codificador\n"
         "  --port <port>            Puerto TCP (default 55101)\n"
         "  --keep-hdr               No apagar el HDR del monitor virtual\n"
         "  --bench <s> [--bench-raw] [--bench-intra] [--dump file.h264]  Benchmark sin tablet\n"
@@ -108,6 +108,7 @@ CliOptions parse_args(int argc, char* argv[]) {
             const auto v = next();
             if (v == "amf") o.cfg.encoder = twinscreen::EncoderBackend::Amf;
             else if (v == "mf") o.cfg.encoder = twinscreen::EncoderBackend::MediaFoundation;
+            else if (v == "nvenc") o.cfg.encoder = twinscreen::EncoderBackend::Nvenc;
             else if (v == "auto") o.cfg.encoder = twinscreen::EncoderBackend::Auto;
             else throw std::runtime_error("Codificador desconocido: " + v);
         } else if (arg == "--port") o.cfg.port = static_cast<uint16_t>(std::stoi(next()));

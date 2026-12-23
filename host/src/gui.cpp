@@ -65,8 +65,8 @@ constexpr const char* kVersionLabel = "v" SIDEGLASS_VERSION;
 struct Settings {
     int fps = 60;
     int bitrate_mbps = 20;
-    int encoder = 0;     // 0 auto, 1 AMF, 2 Media Foundation
-    int display = -1;    // -1 auto (virtual monitor)
+    int encoder = 0;     // 0 auto, 1 AMF, 2 Media Foundation, 3 NVENC
+    std::string display_id; // vacío = automática (monitor virtual)
     bool keep_hdr = false;
     bool auto_usb = true;  // open the app on the tablet when it is plugged in
     bool autostart = true; // start the server when the window opens
@@ -112,6 +112,10 @@ Settings load_settings() {
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
         const std::string k = line.substr(0, eq);
+        if (k == "display_id") {
+            s.display_id = line.substr(eq + 1);
+            continue;
+        }
         int v = 0;
         try {
             v = std::stoi(line.substr(eq + 1));
@@ -119,9 +123,8 @@ Settings load_settings() {
             continue;
         }
         if (k == "fps") s.fps = (v == 30) ? 30 : (v >= 90 ? 90 : 60);
-        else if (k == "bitrate_mbps") s.bitrate_mbps = std::clamp(v, 2, 80);
-        else if (k == "encoder") s.encoder = std::clamp(v, 0, 2);
-        else if (k == "display") s.display = std::max(-1, v);
+        else if (k == "bitrate_mbps") s.bitrate_mbps = std::clamp(v, 4, 50);
+        else if (k == "encoder") s.encoder = std::clamp(v, 0, 3);
         else if (k == "keep_hdr") s.keep_hdr = v != 0;
         else if (k == "auto_usb") s.auto_usb = v != 0;
         else if (k == "autostart") s.autostart = v != 0;
@@ -139,7 +142,7 @@ Settings load_settings() {
 void save_settings(const Settings& s) {
     std::ofstream f(settings_path(), std::ios::trunc);
     f << "fps=" << s.fps << "\nbitrate_mbps=" << s.bitrate_mbps << "\nencoder=" << s.encoder
-      << "\ndisplay=" << s.display << "\nkeep_hdr=" << (s.keep_hdr ? 1 : 0)
+      << "\ndisplay_id=" << s.display_id << "\nkeep_hdr=" << (s.keep_hdr ? 1 : 0)
       << "\nauto_usb=" << (s.auto_usb ? 1 : 0) << "\nautostart=" << (s.autostart ? 1 : 0)
       << "\ntheme=" << s.theme << "\ntablet_w_mm=" << s.tablet_w_mm << "\ntablet_h_mm=" << s.tablet_h_mm
       << "\ntablet_max_w=" << s.tablet_max_w << "\ntablet_max_h=" << s.tablet_max_h
@@ -152,8 +155,9 @@ HostConfig to_config(const Settings& s) {
     c.bitrate_bps = static_cast<uint32_t>(s.bitrate_mbps) * 1'000'000u;
     c.encoder = s.encoder == 1 ? EncoderBackend::Amf
               : s.encoder == 2 ? EncoderBackend::MediaFoundation
+              : s.encoder == 3 ? EncoderBackend::Nvenc
                                : EncoderBackend::Auto;
-    if (s.display >= 0) c.requested_display = s.display;
+    c.requested_display_id = s.display_id;
     c.keep_hdr = s.keep_hdr;
     c.key = s.key;
     return c;
@@ -1104,22 +1108,16 @@ private:
         dl->AddText(fonts_.din, fs, ImVec2(mid.x - tw * 0.5f, mid.y - fs * 0.55f), c, text.c_str());
     }
 
+    // El monitor y, delante, la tablet: la franja de color es el pedazo de escritorio que muestra.
     void draw_logo_mark(ImDrawList* dl, ImVec2 p, float s) {
-        const ImU32 c_left = u32(palette_.muted);
-        const ImU32 c_right = u32(palette_.text);
-        const ImU32 c_acc = u32(palette_.accent);
+        const ImU32 line = u32(palette_.text);
         const float t = std::max(1.6f, s * 0.085f);
-        dl->AddRect(ImVec2(p.x + s * 0.06f, p.y + s * 0.24f), ImVec2(p.x + s * 0.56f, p.y + s * 0.68f), c_left,
-                    s * 0.08f, 0, t);
-        dl->AddRect(ImVec2(p.x + s * 0.62f, p.y + s * 0.14f), ImVec2(p.x + s * 0.94f, p.y + s * 0.84f), c_right,
-                    s * 0.08f, 0, t);
-        const float cy = p.y + s * 0.48f;
-        const float x0 = p.x + s * 0.36f;
-        const float x1 = p.x + s * 0.72f;
-        const float aw = s * 0.14f;
-        dl->AddLine(ImVec2(x0, cy), ImVec2(x1, cy), c_acc, t * 1.15f);
-        dl->AddLine(ImVec2(x1, cy), ImVec2(x1 - aw, cy - aw), c_acc, t * 1.15f);
-        dl->AddLine(ImVec2(x1, cy), ImVec2(x1 - aw, cy + aw), c_acc, t * 1.15f);
+        const auto at = [&](float x, float y) { return ImVec2(p.x + s * x, p.y + s * y); };
+        dl->AddRect(at(0.04f, 0.12f), at(0.74f, 0.62f), line, s * 0.04f, 0, t);
+        dl->AddRectFilled(at(0.20f, 0.76f), at(0.47f, 0.85f), line);
+        dl->AddRectFilled(at(0.56f, 0.36f), at(0.96f, 0.88f), u32(palette_.canvas), s * 0.04f);
+        dl->AddRectFilled(at(0.60f, 0.40f), at(0.78f, 0.66f), u32(palette_.accent));
+        dl->AddRect(at(0.56f, 0.36f), at(0.96f, 0.88f), line, s * 0.04f, 0, t);
     }
 
     void dim_text(const std::string& text) {
@@ -1748,7 +1746,7 @@ private:
             detail = "Tocá INICIAR. Por USB la app se abre sola en la tablet; por Wi-Fi abrí SideGlass en la tablet y elegí esta PC.";
         } else if (st.state == LiveStats::State::Waiting) {
             detail = "Esperando que la tablet se conecte por USB o Wi-Fi.";
-            if (settings_.display < 0 && std::none_of(s.displays.begin(), s.displays.end(),
+            if (settings_.display_id.empty() && std::none_of(s.displays.begin(), s.displays.end(),
                                                       [](const DisplayInfo& d) { return d.is_virtual; })) {
                 detail += " No hay monitor virtual: no se transmite ninguna pantalla hasta que lo configures o "
                           "elijas una en «Pantalla a capturar».";
@@ -1848,9 +1846,9 @@ private:
         }
 
         // 03 CALIDAD
-        static constexpr std::array<const char*, 3> kEnc = {"AUTO", "AMF", "MEDIA FOUNDATION"};
+        static constexpr std::array<const char*, 4> kEnc = {"AUTO", "AMF", "MEDIA FOUNDATION", "NVENC"};
         const std::string sum3 = std::format("{} FPS · {} MBPS · {}", settings_.fps, settings_.bitrate_mbps,
-                                             kEnc[std::clamp(settings_.encoder, 0, 2)]);
+                                             kEnc[std::clamp(settings_.encoder, 0, 3)]);
         if (section_header(2, "CALIDAD", sum3, palette_.muted)) {
             begin_section_body();
             draw_sec_quality(st);
@@ -1943,22 +1941,22 @@ private:
 
         ImGui::Dummy(ImVec2(0, dp(4)));
         sub_label("PANTALLA A CAPTURAR");
-        std::string current = "Automática (monitor virtual)";
+        std::string current = settings_.display_id.empty() ? "Automática (monitor virtual)" : "La elegida no está conectada";
         for (const auto& d : s.displays) {
-            if (d.index == settings_.display) {
+            if (!d.id.empty() && d.id == settings_.display_id) {
                 current = std::format("{}: {}×{}{}", d.index, d.width, d.height, d.is_virtual ? " (virtual)" : "");
             }
         }
         if (ImGui::BeginCombo("##disp", current.c_str())) {
-            if (ImGui::Selectable("Automática (monitor virtual)", settings_.display < 0)) {
-                settings_.display = -1;
+            if (ImGui::Selectable("Automática (monitor virtual)", settings_.display_id.empty())) {
+                settings_.display_id.clear();
                 settings_changed();
             }
             for (const auto& d : s.displays) {
                 const std::string l = std::format("{}: {} {}×{}{}{}", d.index, d.device_name, d.width, d.height,
                                                   d.is_virtual ? " (virtual)" : "", d.is_primary ? " (principal)" : "");
-                if (ImGui::Selectable(l.c_str(), settings_.display == d.index)) {
-                    settings_.display = d.index;
+                if (ImGui::Selectable(l.c_str(), !d.id.empty() && settings_.display_id == d.id)) {
+                    settings_.display_id = d.id;
                     settings_changed();
                 }
             }
@@ -2172,7 +2170,7 @@ private:
         changed |= ImGui::SliderInt("##br", &settings_.bitrate_mbps, 4, 50, "%d Mbps");
         row("Codificador");
         changed |= ImGui::Combo("##enc", &settings_.encoder,
-                                "Automático (AMD AMF)\0" "AMD AMF\0" "Media Foundation (otras GPU)\0");
+                                "Automático (según tu placa)\0" "AMD AMF\0" "Media Foundation (Intel y otras)\0" "NVIDIA NVENC\0");
         changed |= ImGui::Checkbox("Mantener HDR en el monitor virtual (colores lavados)", &settings_.keep_hdr);
         if (changed) settings_changed();
         if (st.state == LiveStats::State::Streaming) {

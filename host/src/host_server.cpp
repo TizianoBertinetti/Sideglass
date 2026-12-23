@@ -167,6 +167,18 @@ private:
 };
 
 
+// Windows reubica los monitores sin avisar a la sesión: se relee dónde está la pantalla.
+void refresh_position(twinscreen::DisplayInfo& disp) {
+    DEVMODEA dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsExA(disp.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0) && dm.dmPelsWidth && dm.dmPelsHeight) {
+        disp.left = dm.dmPosition.x;
+        disp.top = dm.dmPosition.y;
+        disp.width = static_cast<uint16_t>(dm.dmPelsWidth);
+        disp.height = static_cast<uint16_t>(dm.dmPelsHeight);
+    }
+}
+
 void inject_touch_event(const twinscreen::DisplayInfo& disp, const twinscreen::TouchEvent& ev) {
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -513,7 +525,7 @@ std::string handshake_alert(HandshakeResult result, std::string_view ip, uint16_
 }
 
 int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const std::string& dump_path) {
-    const auto selected = pick_best_display(enumerate_displays(), cfg.requested_display);
+    const auto selected = pick_best_display(enumerate_displays(), cfg.requested_display, cfg.requested_display_id);
     if (!selected) {
         std::cerr << "[bench] display not found" << std::endl;
         return 1;
@@ -889,6 +901,18 @@ void serve_client(
 
     control_thread = std::thread([&]() {
         std::vector<uint8_t> record;
+        auto touch_display = display;
+        // Si la tablet se va a mitad de un arrastre, nadie más suelta el botón.
+        struct ButtonGuard {
+            bool down = false;
+            ~ButtonGuard() {
+                if (!down) return;
+                INPUT up{};
+                up.type = INPUT_MOUSE;
+                up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                SendInput(1, &up, sizeof(INPUT));
+            }
+        } button;
         while (!st.stop_requested() && !send_queue.failed.load(std::memory_order_acquire)) {
             fd_set rfds;
             FD_ZERO(&rfds);
@@ -915,7 +939,11 @@ void serve_client(
             if (ptype == twinscreen::PacketType::RequestKeyFrame) {
                 keyframe_requested.store(true, std::memory_order_release);
             } else if (ptype == twinscreen::PacketType::Touch && plen >= 8) {
-                inject_touch_event(display, twinscreen::decode_touch(payload_buf));
+                const auto touch = twinscreen::decode_touch(payload_buf);
+                if (touch.action == 0 || touch.action == 3) refresh_position(touch_display);
+                inject_touch_event(touch_display, touch);
+                if (touch.action == 0) button.down = true;
+                else if (touch.action == 2) button.down = false;
             } else if (ptype == twinscreen::PacketType::Feedback && plen >= 10 && use_udp) {
                 const auto fb = twinscreen::decode_feedback(payload_buf);
                 if (fb.rendered_frames > 0) client_rendering.store(true, std::memory_order_release);
@@ -1297,7 +1325,7 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
 
     const auto displays = enumerate_displays();
     print_displays(displays);
-    const auto selected = pick_best_display(displays, cfg.requested_display);
+    const auto selected = pick_best_display(displays, cfg.requested_display, cfg.requested_display_id);
     if (!selected) {
         err = "No se encontro la pantalla elegida.";
         return false;
@@ -1306,7 +1334,7 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
         err = "Falta la clave de emparejamiento.";
         return false;
     }
-    const bool may_stream = selected->is_virtual || cfg.requested_display.has_value();
+    const bool may_stream = selected->is_virtual || cfg.display_chosen();
     if (!may_stream) {
         std::cout << "[host] " << kNoDisplayAlert << "\n";
     }
@@ -1394,13 +1422,14 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
                 std::lock_guard lock(mtx);
                 session_cfg = cfg;
             }
-            const auto now_sel = pick_best_display(enumerate_displays(), session_cfg.requested_display);
+            const auto now_sel = pick_best_display(enumerate_displays(), session_cfg.requested_display,
+                                                   session_cfg.requested_display_id);
             if (!now_sel) {
                 std::cerr << "[host] Display not found; closing the session.\n";
                 continue;
             }
             // Un monitor físico solo se transmite si el usuario lo eligió.
-            if (!now_sel->is_virtual && !session_cfg.requested_display.has_value()) {
+            if (!now_sel->is_virtual && !session_cfg.display_chosen()) {
                 raise_alert(sink, kNoDisplayAlert);
                 continue;
             }

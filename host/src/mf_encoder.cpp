@@ -66,6 +66,12 @@ bool MfH264Encoder::init(ID3D11Device* d3d11_device, const EncoderConfig& cfg, s
     }
     cfg_ = cfg;
 
+    // Windows N no trae Media Foundation: se cargan a demanda para que el programa abra igual.
+    if (!LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) ||
+        !LoadLibraryExW(L"mf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        error_out = "Media Foundation is not installed (Windows N needs the Media Feature Pack)";
+        return false;
+    }
     HRESULT hr = MFStartup(MF_VERSION);
     if (FAILED(hr)) {
         error_out = std::format("MFStartup failed (0x{:08X})", static_cast<uint32_t>(hr));

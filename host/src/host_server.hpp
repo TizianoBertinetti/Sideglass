@@ -18,6 +18,8 @@ struct HostConfig {
     uint16_t port = kDefaultStreamPort;
     uint16_t discovery_port = kDefaultDiscoveryPort;
     std::optional<int> requested_display; // nullopt = auto (prefers the virtual display)
+    std::string requested_display_id;     // same, by monitor (what the GUI saves); wins over the index
+    [[nodiscard]] bool display_chosen() const { return requested_display.has_value() || !requested_display_id.empty(); }
     int selected_display_index = 0;
     uint16_t width = 0;  // 0 = native resolution of the captured display (fitted to the decoder)
     uint16_t height = 0;

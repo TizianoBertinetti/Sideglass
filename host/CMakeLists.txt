@@ -60,6 +60,7 @@ add_executable(SideGlass WIN32
     src/d3d11_converter.cpp
     src/mf_encoder.cpp
     src/amf_encoder.cpp
+    src/nvenc_encoder.cpp
     src/video_encoder.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
@@ -72,7 +73,8 @@ add_executable(SideGlass WIN32
 
 # GUI subsystem, but keep main(argc, argv): command-line modes attach to the parent console.
 # /DEPENDENTLOADFLAG: imported DLLs come from System32, not from the exe's folder (Downloads).
-target_link_options(SideGlass PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/ENTRY:mainCRTStartup /DEPENDENTLOADFLAG:0x800>)
+target_link_options(SideGlass PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/ENTRY:mainCRTStartup /DEPENDENTLOADFLAG:0x800>
+    $<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:mfplat.dll> $<$<CXX_COMPILER_ID:MSVC>:/DELAYLOAD:mf.dll>)
 
 target_include_directories(SideGlass PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -84,6 +86,7 @@ target_include_directories(SideGlass SYSTEM PRIVATE ${IMGUI_DIR})
 # AMD AMF SDK public headers (MIT, header-only; runtime amfrt64.dll ships with the AMD driver)
 target_include_directories(SideGlass SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvenc # NVIDIA NVENC header (MIT); the DLL ships with the driver
 )
 
 target_link_libraries(SideGlass PRIVATE
@@ -94,6 +97,7 @@ target_link_libraries(SideGlass PRIVATE
     mfplat
     mfuuid
     mf
+    delayimp
     strmiids
     ole32
     winmm

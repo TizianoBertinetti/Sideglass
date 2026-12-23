@@ -2,6 +2,7 @@
 
 #include "amf_encoder.hpp"
 #include "mf_encoder.hpp"
+#include "nvenc_encoder.hpp"
 
 #include <iostream>
 
@@ -13,6 +14,22 @@ std::unique_ptr<VideoEncoder> create_video_encoder(
     const EncoderConfig& cfg,
     bool allow_bgra_input,
     std::string& error_out) {
+    if (backend == EncoderBackend::Auto || backend == EncoderBackend::Nvenc) {
+        std::string nv_error;
+        EncoderConfig nv_cfg = cfg;
+        for (;;) {
+            auto nvenc = std::make_unique<NvencEncoder>();
+            if (nvenc->init(device, nv_cfg, nv_error)) return nvenc;
+            if (nv_cfg.codec != VideoCodec::Hevc) break;
+            nv_cfg.codec = VideoCodec::H264;
+        }
+        std::cerr << "[encoder] NVENC unavailable: " << nv_error << "\n";
+        if (backend == EncoderBackend::Nvenc) {
+            error_out = nv_error;
+            return nullptr;
+        }
+    }
+
     std::string amf_error;
     if (backend == EncoderBackend::Auto || backend == EncoderBackend::Amf) {
         if (cfg.codec == VideoCodec::Hevc) {

@@ -144,10 +144,11 @@ std::vector<DisplayInfo> enumerate_displays() {
             // useless; its PnP hardware id (MONITOR\MTT1337\{...}) is the marker. Only that one counts:
             // it is streamed without asking, and other virtual adapters (Parsec, etc.) are not ours.
             info.is_virtual = is_vdd_device_id(dd.DeviceID);
-            if (!info.is_virtual) {
-                DISPLAY_DEVICEW di{};
-                di.cb = sizeof(di);
-                if (EnumDisplayDevicesW(out_desc.DeviceName, 0, &di, EDD_GET_DEVICE_INTERFACE_NAME)) {
+            DISPLAY_DEVICEW di{};
+            di.cb = sizeof(di);
+            if (EnumDisplayDevicesW(out_desc.DeviceName, 0, &di, EDD_GET_DEVICE_INTERFACE_NAME)) {
+                info.id = wide_to_utf8(di.DeviceID);
+                if (!info.is_virtual) {
                     read_edid_size_mm(di.DeviceID, info.width_mm, info.height_mm);
                 }
             }
@@ -160,9 +161,17 @@ std::vector<DisplayInfo> enumerate_displays() {
 
 std::optional<DisplayInfo> pick_best_display(
     const std::vector<DisplayInfo>& displays,
-    std::optional<int> requested_index
+    std::optional<int> requested_index,
+    const std::string& requested_id
 ) {
     if (displays.empty()) {
+        return std::nullopt;
+    }
+
+    if (!requested_id.empty()) {
+        for (const auto& d : displays) {
+            if (d.id == requested_id) return d;
+        }
         return std::nullopt;
     }
 

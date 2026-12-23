@@ -46,9 +46,12 @@ public:
     virtual bool set_bitrate(uint32_t /*bps*/) { return false; }
 };
 
-enum class EncoderBackend { Auto, Amf, MediaFoundation };
+enum class EncoderBackend { Auto, Amf, MediaFoundation, Nvenc };
 
-// Creates the best available encoder: AMD AMF (native, ultra-low-latency) first, then Media Foundation.
+inline constexpr UINT kVendorNvidia = 0x10DE;
+
+// Creates the best available encoder: the GPU maker's native one (AMD AMF or NVIDIA NVENC, whichever
+// matches the captured display), then Media Foundation (Intel, or a native one that failed).
 // `allow_bgra_input` = the stream has the capture's size, so the encoder may take the desktop
 // texture directly and convert colours in the video engine.
 std::unique_ptr<VideoEncoder> create_video_encoder(
