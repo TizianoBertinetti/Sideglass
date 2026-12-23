@@ -34,11 +34,16 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
-          KEYSTORE_BASE64: ${{ secrets.SIDEGLASS_KEYSTORE_BASE64 }}
+          SIDEGLASS_KEYSTORE_BASE64: ${{ secrets.SIDEGLASS_KEYSTORE_BASE64 }}
+          SIDEGLASS_KEYSTORE_PASSWORD: ${{ secrets.SIDEGLASS_KEYSTORE_PASSWORD }}
+          SIDEGLASS_KEY_ALIAS: ${{ secrets.SIDEGLASS_KEY_ALIAS }}
+          SIDEGLASS_KEY_PASSWORD: ${{ secrets.SIDEGLASS_KEY_PASSWORD }}
         run: |
-          if (-not $env:KEYSTORE_BASE64) { throw "Falta el secreto SIDEGLASS_KEYSTORE_BASE64: no se arma una release con el APK de depuración." }
+          $missing = "KEYSTORE_BASE64", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD" |
+            ForEach-Object { "SIDEGLASS_$_" } | Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          if ($missing) { throw "Faltan secretos: $($missing -join ', '). No se arma una release con el APK de depuración." }
           $path = Join-Path $env:RUNNER_TEMP "sideglass.keystore"
-          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:KEYSTORE_BASE64))
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:SIDEGLASS_KEYSTORE_BASE64))
           "SIDEGLASS_KEYSTORE=$path" >> $env:GITHUB_ENV
 
       - name: Tests, APK, exe y paquete
@@ -74,4 +79,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft
-          --title "SideGlass $GITHUB_REF_NAME" --notes "Ver CHANGELOG.md. SHA-256 en SHA256SUMS.txt."
+          --title "SideGlass $GITHUB_REF_NAME" --notes "Descargá el zip, abrí SideGlass.exe y seguí los pasos: instala la app en la tablet. El exe todavía no tiene firma digital, así que Windows puede mostrar un aviso de SmartScreen. Cambios en CHANGELOG.md y SHA-256 en SHA256SUMS.txt."

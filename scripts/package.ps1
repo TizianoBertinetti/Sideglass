@@ -65,19 +65,25 @@ if ($env:SIDEGLASS_SIGN_THUMBPRINT) {
     $exeSigned = $true
 }
 
-$signed = $apkSigned -and $exeSigned
-$mark = if ($signed) { "" } else { "-SIN-FIRMAR" }
+# Sin la firma del APK no se publica: la versión siguiente no se podría instalar encima.
+# Sin la del exe sí: Windows solo muestra el aviso de SmartScreen.
+$mark = if ($apkSigned) { "" } else { "-NO-PUBLICAR" }
 $apkName = if ($apkSigned) { "SideGlass-$version.apk" } else { "SideGlass-$version-debug.apk" }
 Copy-Item $apk (Join-Path $dist $apkName)
 # Sueltos además de en el zip: quien baja solo el APK también los recibe.
 foreach ($f in "LICENSE", "THIRD_PARTY_NOTICES.md") { Copy-Item (Join-Path $root $f) $dist }
 
-if (-not $signed) {
-    $warning = @("ESTE PAQUETE NO ESTÁ LISTO PARA PUBLICAR.")
-    if (-not $exeSigned) { $warning += "- SideGlass.exe no tiene firma digital: Windows va a mostrar un aviso de SmartScreen." }
-    if (-not $apkSigned) { $warning += "- La app Android es de depuración (firmada con la clave de debug de esta máquina)." }
-    Set-Content (Join-Path $stage "AVISO-SIN-FIRMAR.txt") $warning -Encoding utf8
-    $warning | ForEach-Object { Write-Warning $_ }
+if (-not $apkSigned) {
+    $warning = "ESTE PAQUETE NO ESTÁ LISTO PARA PUBLICAR: la app Android es de depuración (firmada con la clave de debug de esta máquina)."
+    Set-Content (Join-Path $stage "AVISO-NO-PUBLICAR.txt") $warning -Encoding utf8
+    Write-Warning $warning
+}
+if (-not $exeSigned) {
+    Set-Content (Join-Path $stage "LEEME-SMARTSCREEN.txt") -Encoding utf8 -Value @(
+        "SideGlass.exe todavía no tiene firma digital, así que Windows puede mostrar un aviso azul de SmartScreen.",
+        "Para abrirlo: «Más información» y después «Ejecutar de todas formas».",
+        "Podés comprobar la descarga comparándola con SHA256SUMS.txt.")
+    Write-Warning "SideGlass.exe no tiene firma digital: Windows va a mostrar un aviso de SmartScreen."
 }
 
 $zip = Join-Path $dist "SideGlass-$version-windows-x64$mark.zip"

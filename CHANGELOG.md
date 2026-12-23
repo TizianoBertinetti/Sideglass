@@ -19,7 +19,17 @@ Primera versión pensada para que la use otra persona.
 - Sin monitor virtual ya no se transmite un monitor físico, salvo que se lo elija.
 - El exe ya no necesita el Visual C++ Redistributable y tiene información de versión.
 
+### Video
+- Codificador nativo de NVIDIA (NVENC), con latencia ultra baja e intra-refresh. Sin probar todavía en una placa NVIDIA.
+- El programa abre también en Windows N, que no trae Media Foundation.
+
+### Arreglos
+- Si la tablet se desconectaba en medio de un arrastre, el botón del mouse quedaba apretado.
+- Al mover la tablet de lugar durante una sesión, los toques caían donde estaba antes.
+- La pantalla elegida se guarda por monitor: ya no cambia si Windows los reordena.
+
 ### Otros
+- Logo nuevo.
 - El programa pasa a llamarse SideGlass (exe, firewall, carpeta de datos). Los datos de `TwinScreen` se migran.
 - Aviso de red pública, de versiones distintas entre PC y tablet y de versión nueva (se puede apagar).
 - Con Media Foundation ya no se anuncia intra-refresh: la app pide un cuadro clave tras una pérdida.

@@ -9,13 +9,13 @@ Todo se maneja desde un solo programa, `SideGlass.exe`, que trae adentro la app 
 ## Qué hace
 
 - Transmite un monitor virtual de Windows 10/11 a una app Android (8 o posterior), por USB (túnel `adb`) o por Wi-Fi.
-- Codifica con AMD AMF o, si no está, con Media Foundation. Usa HEVC si la tablet lo decodifica por hardware y H.264 si no.
+- Codifica con el motor de tu placa: AMD AMF, NVIDIA NVENC o, en Intel y las demás, Media Foundation. Usa HEVC si la tablet lo decodifica por hardware y H.264 si no.
 - Exige emparejamiento: sin la clave de tu PC no se ve la pantalla ni se mandan toques. Todo el tráfico va cifrado.
 - Por Wi-Fi ajusta el bitrate según la congestión de la red y tolera pérdidas de paquetes.
 
 ## Requisitos
 
-- **PC:** Windows 10 u 11 de 64 bits. Se probó con una GPU AMD (Ryzen 5 5600G, codificador AMF). Con otras GPU usa Media Foundation, **que no se probó** en NVIDIA ni Intel.
+- **PC:** Windows 10 u 11 de 64 bits. Se probó con una GPU AMD (Ryzen 5 5600G). El soporte para NVIDIA (driver 471.41 o posterior) e Intel está programado, pero **todavía no se probó** en esas placas; si NVENC no arranca, usa Media Foundation.
 - **Tablet o teléfono:** Android 8 o posterior. Se usó en una Redmi Pad SE (Android 15); **no se probó en otros equipos**.
 - **Por USB:** [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (`adb`) y la Depuración USB activada. SideGlass no los incluye: busca `adb` en `adb\adb.exe` junto al exe, en el SDK de Android y en el `PATH`.
 - **Por Wi-Fi:** la PC y la tablet en la misma red, marcada como **privada** en Windows.
@@ -24,7 +24,7 @@ Todo se maneja desde un solo programa, `SideGlass.exe`, que trae adentro la app 
 
 Todavía no hay una release publicada; la versión actual del código es la 0.5.0. Cuando exista, estará en la sección **Releases** del repositorio. Mientras tanto se puede compilar (ver más abajo).
 
-1. En **Releases**, bajá `SideGlass-<versión>-windows-x64.zip` y `SHA256SUMS.txt`. Mientras el exe o el APK no tengan firma, el nombre termina en `-SIN-FIRMAR.zip` y adentro hay un `AVISO-SIN-FIRMAR.txt` que dice qué falta firmar.
+1. En **Releases**, bajá `SideGlass-<versión>-windows-x64.zip` y `SHA256SUMS.txt`. El exe todavía no tiene firma digital: Windows puede mostrar un aviso de SmartScreen, y `LEEME-SMARTSCREEN.txt` explica cómo seguir. Un zip que termina en `-NO-PUBLICAR` lleva una app Android de depuración.
 2. Comprobá la descarga (PowerShell) y compará con `SHA256SUMS.txt`:
 
    ```powershell
@@ -58,7 +58,7 @@ Con dos dedos quietos (o la pestaña del borde izquierdo) se abre el panel de la
 ```mermaid
 flowchart LR
     VDD["Monitor virtual<br/>(Virtual Display Driver)"] --> CAP["Captura<br/>Desktop Duplication"]
-    CAP --> ENC["Codificador<br/>AMF o Media Foundation"]
+    CAP --> ENC["Codificador<br/>AMF, NVENC o Media Foundation"]
     ENC --> NET["Cifrado AES-256-GCM"]
     NET -- "USB: TCP 55101 por adb<br/>Wi-Fi: UDP con paridad" --> DEC["App Android<br/>MediaCodec"]
     DEC --> SCR["Pantalla de la tablet"]
@@ -70,7 +70,7 @@ El host (C++20) captura, codifica y envía; la app (Kotlin, Compose) recibe, dec
 - **Capturar y codificar en el mismo hilo.** Las dos etapas comparten el dispositivo D3D11, y un hilo de captura aparte bloqueado en `AcquireNextFrame` frenaba al codificador: en una prueba con la captura separada salieron 9 a 13 fps con 76 a 110 ms de codificación, contra unos 33 fps y 4,5 ms en un solo hilo (escritorio quieto, 2026-12-17). Costo: la captura espera a que termine cada codificación.
 - **Achicar la imagen al límite del decodificador.** La app informa lo que aguanta su MediaCodec y el host escala lo justo. En la Redmi Pad SE, 1920×1200 pasa a 1736×1088. Costo: pierde algo de nitidez cuando el tamaño no coincide, y por eso el setup agrega resoluciones como 1728×1080 que entran sin escalar.
 - **USB por TCP, Wi-Fi por UDP con paridad.** Por cable un registro TCP cifrado por cuadro es simple y seguro. Por Wi-Fi los cuadros salen en fragmentos de hasta 1360 bytes con uno de paridad cada 6, y un ritmo de envío que evita ráfagas. Costo: dos caminos de recepción y un datagrama más cada seis.
-- **Bitrate adaptativo y intra-refresh en Wi-Fi.** La app mide cuánto crece la demora sobre su mínimo (la cola que se forma en la red) y la PC baja el bitrate antes de que haya pérdidas. Con AMF, el intra-refresh renueva la imagen por franjas en unos 0,5 s tras una pérdida, sin esperar un cuadro clave. Costo: una imagen dañada tarda ese tiempo en curarse.
+- **Bitrate adaptativo y intra-refresh en Wi-Fi.** La app mide cuánto crece la demora sobre su mínimo (la cola que se forma en la red) y la PC baja el bitrate antes de que haya pérdidas. Con AMF y NVENC, el intra-refresh renueva la imagen por franjas en unos 0,5 s tras una pérdida, sin esperar un cuadro clave. Costo: una imagen dañada tarda ese tiempo en curarse.
 - **Clave compartida en lugar de red abierta.** Se empareja una vez con QR, código o USB, y el handshake autentica a las dos partes con HMAC-SHA256; las claves de sesión salen de esa clave y de dos retos. Costo: hay que emparejar, todas las tablets comparten la misma clave y las versiones anteriores a la 0.5.0 no conectan.
 
 ## Compilar y probar
@@ -78,7 +78,7 @@ El host (C++20) captura, codifica y envía; la app (Kotlin, Compose) recibe, dec
 Requisitos: Visual Studio 2022 (C++), CMake 3.21 o posterior, JDK 17 y el SDK de Android (`ANDROID_HOME` o `android/local.properties`).
 
 ```text
-host/        SideGlass.exe (C++20): interfaz Dear ImGui, captura DXGI, AMD AMF / Media Foundation
+host/        SideGlass.exe (C++20): interfaz Dear ImGui, captura DXGI, AMF / NVENC / Media Foundation
 android/     App (Kotlin, Compose, MediaCodec)
 protocol/    Vectores de prueba compartidos entre C++ y Kotlin
 scripts/     package.ps1: tests, APK, exe, zip y SHA-256 en dist/
@@ -103,7 +103,7 @@ Hay 14 pruebas en C++ (protocolo, handshake, emparejamiento, setup del driver) y
 
 Medido en la PC de desarrollo: AMF codifica un cuadro en unos 4,2 ms y Media Foundation en unos 7,5 ms (`--bench`, 2026-12-17); cifrar un cuadro de 69 KB cuesta menos de 0,1 ms en el percentil 99. **No se midió la latencia total ni el cifrado en la tablet.**
 
-La versión sale del archivo `VERSION`. Una etiqueta `v<versión>` dispara el workflow, que deja la release **en borrador**; con etiqueta, falla si no está el secreto `SIDEGLASS_KEYSTORE_BASE64`. Diagnóstico sin ventana: `SideGlass.exe --help` (`--serve`, `--bench`, `--list-displays`, `--setup`, `--uninstall`).
+La versión sale del archivo `VERSION`. Una etiqueta `v<versión>` dispara el workflow, que deja la release **en borrador**; con etiqueta, falla si falta alguno de los cuatro secretos de la firma del APK. Diagnóstico sin ventana: `SideGlass.exe --help` (`--serve`, `--bench`, `--list-displays`, `--setup`, `--uninstall`).
 
 ## Limitaciones
 
