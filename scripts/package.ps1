@@ -40,8 +40,9 @@ $releaseApk = "$apkDir\release\app-release.apk"
 $apkSigned = Test-Path $releaseApk
 $apk = if ($apkSigned) { $releaseApk } else { "$apkDir\debug\app-debug.apk" }
 
-# 3. Exe, con el APK adentro.
-Invoke-Checked cmake @("-S", (Join-Path $root "host"), "-B", $BuildDir, "-DSIDEGLASS_APK=$($apk -replace '\\','/')")
+# 3. Exe. El APK va suelto en el zip: así se puede borrar después de instalarlo.
+Invoke-Checked cmake @("-S", (Join-Path $root "host"), "-B", $BuildDir, "-DSIDEGLASS_APK=$($apk -replace '\\','/')",
+    "-DSIDEGLASS_TEST_DOWNLOADS=")
 Invoke-Checked cmake @("--build", $BuildDir, "--config", "Release", "--target", "SideGlass")
 $exe = Join-Path $BuildDir "Release\SideGlass.exe"
 
@@ -51,6 +52,7 @@ if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 $stage = Join-Path $dist "SideGlass"
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Copy-Item $exe $stage
+Copy-Item $apk (Join-Path $stage "SideGlass.apk")
 foreach ($f in "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md") {
     Copy-Item (Join-Path $root $f) $stage
 }

@@ -2,7 +2,7 @@
 
 Usá una tablet o un teléfono Android como segundo monitor de Windows, por cable USB o por Wi-Fi. La pantalla táctil hace de mouse: clic, arrastre y rueda. No hay teclado.
 
-Todo se maneja desde un solo programa, `SideGlass.exe`, que trae adentro la app para Android y la configuración del monitor virtual. El monitor extra lo crea el driver [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver); SideGlass captura esa pantalla, la codifica por hardware y la manda a la tablet, que la decodifica y devuelve los toques.
+Todo se maneja desde un solo programa, `SideGlass.exe`, que instala la app para Android en la tablet y configura el monitor virtual. El monitor extra lo crea el driver [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver); SideGlass captura esa pantalla, la codifica por hardware y la manda a la tablet, que la decodifica y devuelve los toques.
 
 ![Ventana de SideGlass en la PC](docs/capturas/host.png)
 
@@ -43,6 +43,12 @@ Todavía no hay una release publicada; la versión actual del código es la 0.5.
 
 - **Por USB (recomendado):** conectá el cable, aceptá «Permitir depuración USB» y en la sección **Tablet** tocá **Instalar app**. El emparejamiento es automático. HyperOS/MIUI puede pedir confirmar la instalación o activar «Instalar vía USB».
 - **Sin cable:** bajá el APK de la misma release, abrilo en la tablet y permití instalar apps de origen desconocido para el navegador o el gestor de archivos que uses.
+
+### Actualizaciones y espacio
+
+Al abrir, SideGlass consulta GitHub (se puede apagar) y avisa si hay una versión nueva. En **Sistema**, **Actualizar y reiniciar** la descarga, comprueba su SHA-256 y reemplaza el programa; si algo falla, queda la versión que tenías. Nunca se actualiza sin que lo pidas.
+
+La app de Android viene en el zip como `SideGlass.apk`. Una vez instalada en la tablet, **Sistema → Borrar la copia** la saca de la PC. Vuelve con cada versión nueva, y **Instalar app** la descarga si falta.
 
 ## Primer uso
 
@@ -89,7 +95,7 @@ $env:JAVA_HOME = "C:\Program Files\Microsoft\jdk-17.0.20.101-hotspot"
 .\scripts\package.ps1
 ```
 
-`package.ps1` corre los tests y arma el zip y `SHA256SUMS.txt` en `dist/` (borra `dist/` antes). A mano: primero la app (CMake embebe el APK si existe al configurar), después el host.
+`package.ps1` corre los tests y arma el zip y `SHA256SUMS.txt` en `dist/` (borra `dist/` antes). A mano: primero la app (CMake copia el APK al lado del exe si existe al configurar), después el host.
 
 ```powershell
 .\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug
@@ -99,7 +105,7 @@ ctest --test-dir host/build -C Release
 .\host\build\Release\sideglass_tests.exe --bench    # costo del cifrado por cuadro
 ```
 
-Hay 14 pruebas en C++ (protocolo, handshake, emparejamiento, setup del driver) y 28 tests de JVM en la app (seguridad, interoperabilidad con el host, reensamblado UDP y estimación de demora). No cubren la captura, los codificadores, la interfaz ni la instalación real del driver.
+Hay 16 pruebas en C++ (protocolo, handshake, emparejamiento, setup del driver, ritmo de cuadros y actualización) y 28 tests de JVM en la app (seguridad, interoperabilidad con el host, reensamblado UDP y estimación de demora). No cubren la captura, los codificadores, la interfaz ni la instalación real del driver.
 
 Medido en la PC de desarrollo: AMF codifica un cuadro en unos 4,2 ms y Media Foundation en unos 7,5 ms (`--bench`, 2026-12-17); cifrar un cuadro de 69 KB cuesta menos de 0,1 ms en el percentil 99. **No se midió la latencia total ni el cifrado en la tablet.**
 

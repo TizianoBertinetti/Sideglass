@@ -17,6 +17,8 @@ Primera versión pensada para que la use otra persona.
 - No pisa una `vdd_settings.xml` existente: la respalda y solo agrega las resoluciones que faltan.
 - Opción para quitar lo que agregó el setup, sin pisar lo que se haya cambiado después en `vdd_settings.xml`.
 - Sin monitor virtual ya no se transmite un monitor físico, salvo que se lo elija.
+- «Actualizar y reiniciar»: descarga la versión nueva, comprueba su SHA-256 y reemplaza el programa, con vuelta atrás si falla.
+- La app de Android va suelta al lado del exe, que baja de 9 a menos de 2 MB. Se puede borrar después de instalarla y vuelve con cada versión.
 - El exe ya no necesita el Visual C++ Redistributable y tiene información de versión.
 
 ### Video

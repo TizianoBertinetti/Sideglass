@@ -426,6 +426,39 @@ void test_data_dir_migration() {
     fs::remove_all(root);
 }
 
+void test_update_files() {
+    const std::string h(64, 'a'), upper(64, 'B');
+    const auto sums = h + "  SideGlass-0.6.0.apk\r\n" + upper + "  SideGlass-0.6.0-windows-x64.zip\n";
+    CHECK(find_sha256(sums, "SideGlass-0.6.0.apk") == h);
+    CHECK(find_sha256(sums, "SideGlass-0.6.0-windows-x64.zip") == std::string(64, 'b'));
+    CHECK(!find_sha256(sums, "0.6.0.apk")); // nombre completo, no un final parecido
+    CHECK(!find_sha256(std::string(64, 'z') + "  x", "x") && !find_sha256("", "x"));
+
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / std::format("sg-update-{}", GetCurrentProcessId());
+    fs::remove_all(root);
+    fs::create_directories(root);
+    auto write = [&](const char* name, const char* text) { std::ofstream(root / name) << text; };
+    auto read = [&](const char* name) {
+        std::string line;
+        std::ifstream in(root / name);
+        std::getline(in, line);
+        return line;
+    };
+    std::string err;
+    write("app.exe", "viejo");
+    write("app.nuevo", "nuevo");
+    write("apk.nuevo", "apk"); // el usuario había borrado el APK: vuelve con la versión nueva
+    CHECK(replace_files({{root / "app.nuevo", root / "app.exe"}, {root / "apk.nuevo", root / "app.apk"}}, err));
+    CHECK(read("app.exe") == "nuevo" && read("app.apk") == "apk" && !fs::exists(root / "app.exe.old"));
+
+    // Si el segundo falla, el primero vuelve a su versión anterior y no queda nada a medias.
+    write("app.nuevo", "roto");
+    CHECK(!replace_files({{root / "app.nuevo", root / "app.exe"}, {root / "no-existe", root / "app.apk"}}, err));
+    CHECK(read("app.exe") == "nuevo" && read("app.apk") == "apk" && !fs::exists(root / "app.exe.old"));
+    fs::remove_all(root);
+}
+
 // Servidor de una sola conexión para SecureInteropTest.kt: handshake, lee un registro y lo devuelve
 // por TCP y por dos datagramas UDP al puerto que venga en los primeros 2 bytes.
 int interop_server() {
@@ -596,6 +629,7 @@ int main(int argc, char* argv[]) {
     test_recommended_mode();
     test_data_dir_migration();
     test_frame_pacing();
+    test_update_files();
     if (g_failures == 0) std::cout << "OK\n";
     return g_failures == 0 ? 0 : 1;
 }

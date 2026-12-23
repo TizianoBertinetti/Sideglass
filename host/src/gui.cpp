@@ -12,6 +12,7 @@
 #include "qr.hpp"
 #include "system_setup.hpp"
 #include "update_check.hpp"
+#include "updater.hpp"
 #include "version.hpp"
 
 #include <winsock2.h>
@@ -728,6 +729,7 @@ float dp(float v) { return v * g_dpi_scale; }
 // ---------------------------------------------------------------------------------------------
 class Panel {
 public:
+    bool restart_updated() const { return restart_updated_; }
     Panel(Shared& sh, HostServer& server, Settings& settings, Fonts fonts)
         : sh_(sh), server_(server), settings_(settings), fonts_(fonts), palette_(resolve_palette(settings.theme)) {
         ips_ = local_ipv4_addresses();
@@ -2016,13 +2018,13 @@ private:
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            ImGui::BeginDisabled(is_busy || !apk_available());
+            ImGui::BeginDisabled(is_busy);
             if (ImGui::Button(has_app ? "Actualizar app" : "Instalar app")) {
                 install_apk(usb->serial, *s.adb_path);
             }
             ImGui::EndDisabled();
-            if (!apk_available() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip("Este exe no trae la app embebida y no hay un .apk al lado.");
+            if (!apk_available() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Primero la descarga: no está guardada en esta PC.");
             }
         } else if (pending && pending->state == "unauthorized") {
             status_line(palette_.warn, "Aceptá «Permitir depuración USB» en la pantalla de la tablet.");
@@ -2122,33 +2124,17 @@ private:
         sh_.set_notice("Clave nueva: volvé a emparejar las tablets.", false);
     }
 
-    bool apk_available() {
-        if (!apk_checked_) {
-            apk_checked_ = true;
-            std::error_code ec;
-            const auto dir = exe_path().parent_path();
-            if (has_resource(kResApk)) {
-                apk_source_ = "embedded";
-            } else if (std::filesystem::exists(dir / "SideGlass.apk", ec)) {
-                apk_source_ = (dir / "SideGlass.apk").string();
-            }
-        }
-        return !apk_source_.empty();
+    static bool apk_available() {
+        std::error_code ec;
+        return std::filesystem::exists(local_apk(), ec);
     }
 
     void install_apk(const std::string& serial, const std::filesystem::path& adb_path) {
-        const std::string source = apk_source_;
-        post_task("Instalando la app (si la tablet pregunta, tocá Instalar)", [this, serial, adb_path, source] {
-            std::filesystem::path apk = source;
-            if (source == "embedded") {
-                const auto data = load_resource(kResApk);
-                if (!data) {
-                    sh_.set_notice("No se pudo leer la app embebida.", true);
-                    return;
-                }
-                apk = app_data_dir() / "SideGlass.apk";
-                std::ofstream f(apk, std::ios::binary | std::ios::trunc);
-                f.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+        post_task("Instalando la app (si la tablet pregunta, tocá Instalar)", [this, serial, adb_path] {
+            const std::filesystem::path apk = local_apk();
+            if (std::string err; !apk_available() && !download_apk(err)) {
+                sh_.set_notice("App de Android: " + err, true);
+                return;
             }
             Adb adb(adb_path);
             std::string out;
@@ -2278,9 +2264,33 @@ private:
         }
         if (!s.update_version.empty()) {
             status_line(palette_.accent, "Hay una versión nueva: " + s.update_version);
-            if (ImGui::Button("Ver la descarga")) {
+            ImGui::BeginDisabled(!s.busy.empty());
+            if (primary_button("Actualizar y reiniciar")) {
+                post_task("Descargando la versión " + s.update_version, [this, version = s.update_version] {
+                    std::string err;
+                    if (install_update(version, err)) restart_updated_ = true;
+                    else sh_.set_notice("No se actualizó: " + err, true);
+                });
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Ver los cambios")) {
                 ShellExecuteW(nullptr, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
             }
+        }
+
+        std::error_code ec;
+        const auto apk_bytes = std::filesystem::file_size(local_apk(), ec);
+        if (!ec) {
+            status_line(palette_.muted, std::format("App de Android guardada en esta PC: {:.1f} MB", apk_bytes / 1e6));
+            ImGui::BeginDisabled(!s.busy.empty());
+            if (ImGui::Button("Borrar la copia")) {
+                std::filesystem::remove(local_apk(), ec);
+                if (ec) sh_.set_notice("No se pudo borrar la app guardada.", true);
+                else sh_.set_notice("Copia borrada. La app de la tablet sigue instalada.", false);
+            }
+            ImGui::EndDisabled();
+            dim_text("Si ya la instalaste no hace falta. Vuelve con cada versión nueva o al tocar Instalar app.");
         }
 
         ImGui::Dummy(ImVec2(0, dp(6)));
@@ -2319,12 +2329,11 @@ private:
     int hist_count_ = 0;
     uint64_t last_sample_ = 0;
     int mode_sel_ = -1;
-    bool apk_checked_ = false;
     bool show_pairing_ = false;
     bool confirm_new_key_ = false;
     bool confirm_uninstall_ = false;
     uint64_t last_alert_ = 0;
-    std::string apk_source_;
+    std::atomic<bool> restart_updated_{false};
     int open_section_ = -1;
     std::optional<DisplayPosition> drag_target_; // side the glass is being dragged to
     std::optional<DisplayPosition> pending_pos_; // dropped there, waiting for Windows to apply it
@@ -2432,6 +2441,7 @@ int run_gui() {
     std::jthread watcher([&] { watcher_loop(shared); });
     std::jthread tasks([&] { task_loop(shared); });
     std::jthread preview([&] { preview_loop(shared); });
+    std::jthread cleanup(clean_update_leftovers);
     std::jthread updates;
     if (settings.check_updates) {
         updates = std::jthread([&] {
@@ -2474,7 +2484,7 @@ int run_gui() {
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
         }
-        if (done) break;
+        if (done || panel.restart_updated()) break;
         panel.tick();
         hidden = !window_on_screen(hwnd);
         if (hidden) {
@@ -2533,6 +2543,9 @@ int run_gui() {
     DestroyWindow(hwnd);
     UnregisterClassW(kWindowClass, inst);
     if (single) CloseHandle(single);
+    if (panel.restart_updated()) { // ya sin el mutex de instancia única
+        ShellExecuteW(nullptr, L"open", exe_path().wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
     return 0;
 }
 

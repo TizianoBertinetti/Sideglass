@@ -13,9 +13,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 configure_file(resources/version.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/version.hpp @ONLY)
 
-# ---- Embedded resources: icon, version info, Virtual Display Driver settings and the Android app ----
+# ---- Embedded resources: icon, version info, and Virtual Display Driver settings ----
 set(SG_APK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../android/app/build/outputs/apk")
-set(SIDEGLASS_APK "" CACHE FILEPATH "APK embedded in SideGlass.exe (default: signed release, else debug)")
+set(SIDEGLASS_APK "" CACHE FILEPATH "APK copied next to SideGlass.exe (default: signed release, else debug)")
 set(SG_APK "${SIDEGLASS_APK}")
 if(NOT SG_APK)
     if(EXISTS "${SG_APK_DIR}/release/app-release.apk")
@@ -26,19 +26,8 @@ if(NOT SG_APK)
 endif()
 set(TS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/twinscreen.ico")
 set(TS_VDD "${CMAKE_CURRENT_SOURCE_DIR}/resources/vdd_settings.xml")
-if(SG_APK AND EXISTS "${SG_APK}")
-    file(TO_CMAKE_PATH "${SG_APK}" TS_APK)
-    set(TS_APK_LINE "202 RCDATA \"${TS_APK}\"")
-    message(STATUS "SideGlass: embedding Android app ${TS_APK}")
-else()
-    set(TS_APK_LINE "")
-    message(WARNING "SideGlass: no APK found (build the Android app first to embed it)")
-endif()
 configure_file(resources/twinscreen.rc.in ${CMAKE_CURRENT_BINARY_DIR}/twinscreen.rc @ONLY)
 set(TS_RC_DEPS "${TS_ICON};${TS_VDD}")
-if(TS_APK_LINE)
-    list(APPEND TS_RC_DEPS "${SG_APK}")
-endif()
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/twinscreen.rc PROPERTIES OBJECT_DEPENDS "${TS_RC_DEPS}")
 
 set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
@@ -50,6 +39,7 @@ add_executable(SideGlass WIN32
     src/host_server.cpp
     src/secure.cpp
     src/update_check.cpp
+    src/updater.cpp
     src/log_sink.cpp
     src/process_util.cpp
     src/adb.cpp
@@ -70,6 +60,19 @@ add_executable(SideGlass WIN32
     ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/twinscreen.rc
 )
+
+# La app Android va suelta al lado del exe, para que el usuario pueda borrarla.
+if(SG_APK AND EXISTS "${SG_APK}")
+    add_custom_command(TARGET SideGlass POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${SG_APK}" "$<TARGET_FILE_DIR:SideGlass>/SideGlass.apk")
+else()
+    message(WARNING "SideGlass: no APK found (build the Android app first)")
+endif()
+# Probar la actualización contra un servidor local: -DSIDEGLASS_TEST_DOWNLOADS=http://127.0.0.1:8123
+set(SIDEGLASS_TEST_DOWNLOADS "" CACHE STRING "Test only: base URL of the releases (never set for a release)")
+if(SIDEGLASS_TEST_DOWNLOADS)
+    target_compile_definitions(SideGlass PRIVATE SIDEGLASS_TEST_DOWNLOADS=L"${SIDEGLASS_TEST_DOWNLOADS}")
+endif()
 
 # GUI subsystem, but keep main(argc, argv): command-line modes attach to the parent console.
 # /DEPENDENTLOADFLAG: imported DLLs come from System32, not from the exe's folder (Downloads).

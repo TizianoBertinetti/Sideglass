@@ -50,6 +50,73 @@ namespace twinscreen {
     return v;
 }
 
+// SHA-256 de `name` en un SHA256SUMS.txt ("<64 hex>  <nombre>" por línea), en minúsculas.
+[[nodiscard]] inline std::optional<std::string> find_sha256(std::string_view sums, std::string_view name) {
+    while (!sums.empty()) {
+        const size_t end = sums.find('\n');
+        auto line = sums.substr(0, end);
+        sums = end == std::string_view::npos ? std::string_view{} : sums.substr(end + 1);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.size() != 66 + name.size() || !line.ends_with(name) || line[64] != ' ') continue;
+        std::string hash(line.substr(0, 64));
+        for (auto& c : hash) {
+            if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (hash.find_first_not_of("0123456789abcdef") == std::string::npos) return hash;
+    }
+    return std::nullopt;
+}
+
+struct FileSwap {
+    std::filesystem::path from;
+    std::filesystem::path to;
+};
+
+[[nodiscard]] inline std::filesystem::path old_name(std::filesystem::path path) {
+    path += L".old";
+    return path;
+}
+
+// Pone cada `from` en su `to`, todos o ninguno. Windows deja renombrar un exe abierto pero no pisarlo: lo
+// anterior se aparta como .old, vuelve a su lugar si algo falla y se borra al final (el exe en uso queda).
+[[nodiscard]] inline bool replace_files(const std::vector<FileSwap>& swaps, std::string& err) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    size_t done = 0;
+    bool ok = true;
+    for (; done < swaps.size(); ++done) {
+        const auto& s = swaps[done];
+        const auto old = old_name(s.to);
+        fs::remove(old, ec);
+        const bool existed = fs::exists(s.to, ec);
+        if (existed) {
+            fs::rename(s.to, old, ec);
+            if (ec) {
+                ok = false;
+                break;
+            }
+        }
+        fs::rename(s.from, s.to, ec);
+        if (ec) {
+            std::error_code back;
+            if (existed) fs::rename(old, s.to, back);
+            ok = false;
+            break;
+        }
+    }
+    if (!ok) {
+        err = "no se pudieron reemplazar los archivos (" + std::to_string(ec.value()) + ").";
+        while (done-- > 0) {
+            std::error_code back;
+            fs::remove(swaps[done].to, back);
+            if (fs::exists(old_name(swaps[done].to), back)) fs::rename(old_name(swaps[done].to), swaps[done].to, back);
+        }
+        return false;
+    }
+    for (const auto& s : swaps) fs::remove(old_name(s.to), ec);
+    return true;
+}
+
 // Versión más alta entre los "tag_name" de la respuesta de GitHub, si es más nueva que `current`.
 [[nodiscard]] inline std::optional<std::string> newer_release(std::string_view json, std::string_view current) {
     const auto mine = parse_version(current);

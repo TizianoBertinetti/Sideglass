@@ -10,7 +10,6 @@ namespace twinscreen {
 
 // Resource ids embedded in the exe (resources/twinscreen.rc).
 inline constexpr int kResVddSettings = 201;
-inline constexpr int kResApk = 202;
 
 struct DisplayMode {
     uint16_t width = 0;
@@ -47,7 +46,6 @@ bool firewall_rules_present();
 bool public_network_warning();
 
 std::optional<std::vector<uint8_t>> load_resource(int id);
-bool has_resource(int id);
 
 // Relaunches this exe elevated (UAC) with --setup or --uninstall and waits. Returns the exit code,
 // or -1 if the user cancelled the UAC prompt.

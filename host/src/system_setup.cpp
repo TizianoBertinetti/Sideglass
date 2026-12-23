@@ -599,10 +599,6 @@ std::optional<std::vector<uint8_t>> load_resource(int id) {
     return std::vector<uint8_t>(data, data + size);
 }
 
-bool has_resource(int id) {
-    return FindResourceW(nullptr, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10)) != nullptr;
-}
-
 int run_elevated(const wchar_t* argument) {
     const std::wstring exe = exe_path().wstring();
     SHELLEXECUTEINFOW sei{};

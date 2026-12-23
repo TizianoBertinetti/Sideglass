@@ -11,6 +11,9 @@
 namespace twinscreen {
 
 std::optional<std::string> check_for_update() {
+#ifdef SIDEGLASS_TEST_DOWNLOADS
+    return "99.0.0";
+#endif
     struct Close {
         void operator()(void* h) const { WinHttpCloseHandle(h); }
     };
