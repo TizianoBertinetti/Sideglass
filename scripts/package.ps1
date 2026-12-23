@@ -1,7 +1,7 @@
 ﻿# Arma el paquete de release en dist/: tests, APK, exe, zip y SHA-256.
 #   .\scripts\package.ps1 [-BuildDir <carpeta de CMake>]
 #
-# Firma (opcional; sin ella el paquete sale marcado SIN-FIRMAR):
+# Firma (opcional; sin la del APK el paquete sale marcado NO-PUBLICAR):
 #   APK: SIDEGLASS_KEYSTORE, SIDEGLASS_KEYSTORE_PASSWORD, SIDEGLASS_KEY_ALIAS, SIDEGLASS_KEY_PASSWORD
 #        (o android/keystore.properties).
 #   Exe: SIDEGLASS_SIGN_THUMBPRINT, huella de un certificado del almacén de Windows.
