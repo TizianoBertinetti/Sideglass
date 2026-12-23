@@ -22,6 +22,10 @@ Primera versión pensada para que la use otra persona.
 ### Video
 - Codificador nativo de NVIDIA (NVENC), con latencia ultra baja e intra-refresh. Sin probar todavía en una placa NVIDIA.
 - El programa abre también en Windows N, que no trae Media Foundation.
+- El límite de FPS se respeta: antes con 60 podían salir 85. Los cuadros repetidos ya no atrasan a los nuevos.
+- Con la pantalla quieta, después de un segundo para afinar la imagen se mandan unos 10 cuadros por segundo en vez de 50.
+- La ventana gasta cerca de la mitad de procesador: se dibuja solo si algo cambia, y la vista previa (30 FPS) se apaga si no se ve.
+- Los equipos por USB se consultan al servidor de `adb` sin abrir un proceso cada segundo y medio.
 
 ### Arreglos
 - Si la tablet se desconectaba en medio de un arrastre, el botón del mouse quedaba apretado.

@@ -5,6 +5,7 @@
 #include "dxgi_capture.hpp"
 #include "net_raii.hpp"
 #include "app_paths.hpp"
+#include "frame_scheduler.hpp"
 #include "logic.hpp"
 
 #include <objbase.h>
@@ -437,56 +438,6 @@ struct Pipeline {
     }
 };
 
-// Decides *when* to encode. Captures arrive at the virtual display's refresh (VFR: only when
-// something changed). We encode immediately on change (no extra sleep = no added latency), cap the
-// rate at the target fps, and keep a minimum refresh of fps/2 while idle so the rate control can
-// refine a blurry first frame into sharp text (Sunshine's "minimum_fps_target" behaviour).
-class FrameScheduler {
-public:
-    explicit FrameScheduler(uint16_t fps)
-        : period_(std::chrono::microseconds(1'000'000 / fps)),
-          min_gap_(std::chrono::microseconds(1'000'000 / fps * 7 / 10)),
-          idle_refresh_(std::chrono::microseconds(1'800'000 / fps)) {}
-
-    [[nodiscard]] uint32_t acquire_timeout_ms(Clock::time_point now) const {
-        if (!dirty_) {
-            // Wake up in time for the idle refresh, but never sleep longer than one frame period
-            // (cursor-only changes are detected on timeout).
-            const auto until_refresh = (last_encode_ + idle_refresh_) - now;
-            const auto wait = std::min<Clock::duration>(period_, std::max<Clock::duration>(Clock::duration::zero(), until_refresh));
-            return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count());
-        }
-        const auto wait = (last_encode_ + min_gap_) - now;
-        return static_cast<uint32_t>(std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()));
-    }
-
-    void mark_dirty() { dirty_ = true; }
-
-    [[nodiscard]] bool should_encode(Clock::time_point now, bool force) const {
-        const auto since = now - last_encode_;
-        if (force) return true;
-        if (dirty_) return since >= min_gap_;
-        return since >= idle_refresh_;
-    }
-
-    void on_encoded(Clock::time_point now) {
-        last_encode_ = now;
-        dirty_ = false;
-    }
-
-    [[nodiscard]] Clock::duration next_wait(Clock::time_point now) const {
-        const auto target = dirty_ ? (last_encode_ + min_gap_) : (last_encode_ + idle_refresh_);
-        return std::max(Clock::duration::zero(), target - now);
-    }
-
-private:
-    std::chrono::microseconds period_;
-    std::chrono::microseconds min_gap_;
-    std::chrono::microseconds idle_refresh_;
-    Clock::time_point last_encode_{};
-    bool dirty_ = true;
-};
-
 struct StageStats {
     double sum_cap = 0, sum_conv = 0, sum_enc = 0;
     double max_enc = 0;
@@ -543,7 +494,7 @@ int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const st
         return 1;
     }
     MmcssGuard mmcss(L"Capture");
-    FrameScheduler sched(cfg.fps);
+    twinscreen::FrameScheduler sched(cfg.fps);
     std::ofstream dump;
     if (!dump_path.empty()) dump.open(dump_path, std::ios::binary | std::ios::trunc);
     std::vector<uint8_t> au;
@@ -564,7 +515,7 @@ int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const st
         const auto t1 = Clock::now();
         ++s.captures;
         s.sum_cap += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        if (is_new) sched.mark_dirty();
+        if (is_new) sched.mark_dirty(t1);
         if (!raw && !sched.should_encode(t1, first)) continue;
         ID3D11Texture2D* input = p.encoder_input(p.capture.frame_texture());
         if (!input) continue;
@@ -862,6 +813,7 @@ void serve_client(
     RateController rate(start_bitrate, max_bitrate);
     uint32_t last_applied_bitrate = start_bitrate;
     std::atomic<uint32_t> ctl_rx{0};          // control packets received from the tablet (telemetry)
+    std::atomic<bool> frames_lost{false};     // Wi-Fi: lost frames since the last check
     std::atomic<bool> client_rendering{false}; // Wi-Fi: client reported decoded frames
     const auto session_start = Clock::now();
     std::atomic<int64_t> last_ctl_rx_ms{0};
@@ -947,6 +899,7 @@ void serve_client(
             } else if (ptype == twinscreen::PacketType::Feedback && plen >= 10 && use_udp) {
                 const auto fb = twinscreen::decode_feedback(payload_buf);
                 if (fb.rendered_frames > 0) client_rendering.store(true, std::memory_order_release);
+                if (fb.lost_frames > 0) frames_lost.store(true, std::memory_order_relaxed);
                 rate.on_feedback(fb, Clock::now());
             }
         }
@@ -1071,7 +1024,7 @@ void serve_client(
     //    (measured: encode 4 ms in order vs ~60 ms with a separate capture thread).
     rate.arm(Clock::now() + std::chrono::seconds(2)); // grace period before the first report
     MmcssGuard mmcss(L"Capture");
-    FrameScheduler sched(cfg.fps);
+    twinscreen::FrameScheduler sched(cfg.fps);
     const auto start_time = Clock::now();
     auto last_tcp_send = start_time;
     auto last_idr = start_time - std::chrono::seconds(10);
@@ -1107,7 +1060,8 @@ void serve_client(
             continue;
         }
         const Clock::time_point t1 = Clock::now();
-        if (is_new_frame) sched.mark_dirty();
+        if (is_new_frame) sched.mark_dirty(t1);
+        if (frames_lost.exchange(false, std::memory_order_relaxed)) sched.refine(t1);
 
         // Adaptive bitrate (Wi-Fi): apply what RateController decided, and close silent dead UDP peers.
         if (use_udp) {

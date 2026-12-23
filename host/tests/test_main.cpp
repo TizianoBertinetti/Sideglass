@@ -3,6 +3,7 @@
 //   sideglass_tests --write-vectors  regenera protocol/vectors.txt (compartido con Kotlin)
 //   sideglass_tests --interop        acepta una conexión en 127.0.0.1 para el test de Kotlin
 //   sideglass_tests --bench          costo del cifrado por cuadro a 50 Mbps y 90 fps
+#include "frame_scheduler.hpp"
 #include "logic.hpp"
 #include "net_raii.hpp"
 #include "protocol.hpp"
@@ -505,6 +506,67 @@ int bench() {
     return percentile(tcp, 0.99) < 1.0 && percentile(udp, 0.99) < 1.0 ? 0 : 1;
 }
 
+// Simula el bucle de captura: cambios a `content_fps` en una pantalla de `hz`, con jitter.
+struct PacingResult {
+    double fps = 0;         // cuadros enviados por segundo
+    double repeated = 0;    // de esos, los que no traían nada nuevo
+    double max_wait_ms = 0; // lo que esperó un cambio antes de codificarse
+};
+
+PacingResult simulate_pacing(int hz, double content_fps, uint16_t limit) {
+    using namespace std::chrono;
+    twinscreen::FrameScheduler sched(limit);
+    const auto t0 = steady_clock::now();
+    constexpr int kSeconds = 10;
+    PacingResult r;
+    int sent = 0, repeated = 0;
+    int64_t tick = 0, shown = -1;
+    int64_t pending_since_us = -1;
+    for (int64_t us = 0; us < kSeconds * 1'000'000; us += 100) {
+        const auto now = t0 + microseconds(us);
+        const int64_t jitter = (tick * 7919) % 1500; // hasta 1,5 ms tarde
+        if (us >= tick * 1'000'000 / hz + jitter) {
+            const auto content = static_cast<int64_t>(static_cast<double>(tick) / hz * content_fps + 1e-6);
+            if (content != shown) {
+                shown = content;
+                sched.mark_dirty(now);
+                if (pending_since_us < 0) pending_since_us = us;
+            }
+            ++tick;
+        }
+        if (!sched.should_encode(now, false)) continue;
+        ++sent;
+        if (pending_since_us < 0) ++repeated;
+        else r.max_wait_ms = std::max(r.max_wait_ms, static_cast<double>(us - pending_since_us) / 1000.0);
+        pending_since_us = -1;
+        sched.on_encoded(now);
+    }
+    r.fps = static_cast<double>(sent) / kSeconds;
+    r.repeated = static_cast<double>(repeated) / kSeconds;
+    return r;
+}
+
+void test_frame_pacing() {
+    // Un video de 60 (o 24, o 30) en la pantalla de 90 Hz sale a su ritmo, sin repetidos ni esperas
+    for (const double content : {24.0, 30.0, 60.0}) {
+        const auto r = simulate_pacing(90, content, 90);
+        CHECK(std::abs(r.fps - content) < 1.0);
+        CHECK(r.repeated == 0);
+        CHECK(r.max_wait_ms < 0.2);
+    }
+    // Movimiento continuo a la misma frecuencia que el límite: no pierde cuadros
+    CHECK(std::abs(simulate_pacing(90, 90, 90).fps - 90) < 1.0);
+    CHECK(std::abs(simulate_pacing(60, 60, 60).fps - 60) < 1.0);
+    // Pantallas más rápidas que el límite: no lo pasa de largo y lo alcanza
+    for (const int hz : {120, 144, 240}) {
+        const double fps = simulate_pacing(hz, hz, 90).fps;
+        CHECK(fps > 85 && fps < 93);
+    }
+    // Pantalla quieta: un segundo a fps/1.8 para afinar la imagen y después 10 por segundo
+    const auto idle = simulate_pacing(90, 0, 90);
+    CHECK(idle.fps > 13 && idle.fps < 15);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -533,6 +595,7 @@ int main(int argc, char* argv[]) {
     test_vdd_device_id();
     test_recommended_mode();
     test_data_dir_migration();
+    test_frame_pacing();
     if (g_failures == 0) std::cout << "OK\n";
     return g_failures == 0 ? 0 : 1;
 }

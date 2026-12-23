@@ -2,7 +2,11 @@
 
 #include "app_paths.hpp"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <algorithm>
+#include <charconv>
 #include <format>
 #include <sstream>
 
@@ -13,6 +17,53 @@ namespace {
 std::string trim(std::string s) {
     while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
     return s;
+}
+
+bool recv_exact(SOCKET s, char* out, int len) {
+    while (len > 0) {
+        const int n = recv(s, out, len, 0);
+        if (n <= 0) return false;
+        out += n;
+        len -= n;
+    }
+    return true;
+}
+
+// Asks the running adb server directly (what `adb devices -l` does), without starting a process every
+// time. nullopt if there is no server or it answered something else.
+std::optional<std::string> query_server_devices() {
+    static const bool ready = [] {
+        WSADATA wsa{};
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    if (!ready) return std::nullopt;
+    struct Socket {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ~Socket() {
+            if (s != INVALID_SOCKET) closesocket(s);
+        }
+    } sock;
+    if (sock.s == INVALID_SOCKET) return std::nullopt;
+    const DWORD timeout = 3000;
+    setsockopt(sock.s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(5037);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(sock.s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) return std::nullopt;
+
+    constexpr std::string_view kRequest = "000ehost:devices-l"; // 4 hex digits of length + request
+    if (send(sock.s, kRequest.data(), static_cast<int>(kRequest.size()), 0) != static_cast<int>(kRequest.size())) {
+        return std::nullopt;
+    }
+    char head[8];
+    if (!recv_exact(sock.s, head, sizeof(head)) || std::string_view(head, 4) != "OKAY") return std::nullopt;
+    int len = 0;
+    const auto parsed = std::from_chars(head + 4, head + 8, len, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != head + 8) return std::nullopt;
+    std::string text(static_cast<size_t>(len), '\0');
+    if (!recv_exact(sock.s, text.data(), len)) return std::nullopt;
+    return text;
 }
 
 } // namespace
@@ -70,9 +121,13 @@ ProcessResult Adb::run(const std::string& serial, const std::wstring& args, DWOR
 
 std::vector<AdbDevice> Adb::devices() {
     std::vector<AdbDevice> out;
-    const auto r = run({}, L"devices -l", 8000);
-    if (!r.ok()) return out;
-    std::istringstream in(r.output);
+    auto text = query_server_devices();
+    if (!text) { // no server yet: the exe starts it
+        const auto r = run({}, L"devices -l", 8000);
+        if (!r.ok()) return out;
+        text = r.output;
+    }
+    std::istringstream in(*text);
     std::string line;
     while (std::getline(in, line)) {
         line = trim(line);

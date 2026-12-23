@@ -38,6 +38,8 @@ struct MonitorPreview::Impl {
     wgc::Direct3D11CaptureFramePool pool{nullptr};
     wgc::GraphicsCaptureSession session{nullptr};
     winrt::Windows::Graphics::SizeInt32 pool_size{};
+    // Never closed (one per process): a late FrameArrived may still signal it after stop().
+    HANDLE frame_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     ID3D11Texture2D* tex = nullptr;
     ID3D11ShaderResourceView* full_view = nullptr;  // all mips, for GenerateMips
@@ -127,6 +129,8 @@ bool MonitorPreview::start(ID3D11Device* device, HMONITOR monitor, std::string& 
         impl_->pool_size = impl_->item.Size();
         impl_->pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(impl_->rt_device, kPixelFormat,
                                                                           kPoolBuffers, impl_->pool_size);
+        // Windows only sends a frame when something on that monitor changed: the window sleeps until then.
+        impl_->pool.FrameArrived([event = impl_->frame_event](const auto&, const auto&) { SetEvent(event); });
         impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
         try {
             impl_->session.IsCursorCaptureEnabled(true);
@@ -168,6 +172,10 @@ void MonitorPreview::stop() {
     if (impl_->device) impl_->device->Release();
     impl_->device = nullptr;
     impl_->mon = nullptr;
+}
+
+HANDLE MonitorPreview::frame_event() const {
+    return impl_->frame_event;
 }
 
 bool MonitorPreview::running() const {

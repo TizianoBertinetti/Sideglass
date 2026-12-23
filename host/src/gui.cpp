@@ -336,6 +336,22 @@ void watcher_loop(Shared& sh) {
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
+// False if the window is minimized or completely covered by others: nothing to draw then.
+bool window_on_screen(HWND hwnd) {
+    if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) return false;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r)) return true;
+    constexpr int kSteps = 6;
+    for (int y = 0; y <= kSteps; ++y) {
+        for (int x = 0; x <= kSteps; ++x) {
+            const POINT p{r.left + 12 + (r.right - r.left - 24) * x / kSteps, r.top + 12 + (r.bottom - r.top - 24) * y / kSteps};
+            const HWND at = WindowFromPoint(p);
+            if (at && GetAncestor(at, GA_ROOT) == hwnd) return true;
+        }
+    }
+    return false;
+}
+
 // Twice a second, while the window is drawing the stage, takes a small GDI picture of the virtual
 // monitor. It never touches the Desktop Duplication + encoder device.
 void preview_loop(Shared& sh) {
@@ -764,7 +780,10 @@ public:
     }
 
     // Redraw often while the live picture runs or the stage is animating.
-    bool wants_fast_redraw() const { return preview_.running() || animating_; }
+    bool animating() const { return animating_; }
+    // Takes the newest picture of the virtual monitor. True if there is something new to draw.
+    bool poll_preview() { return preview_.update(g_gfx.ctx); }
+    HANDLE preview_event() const { return preview_.frame_event(); }
     void pause_preview() { preview_.stop(); }
 
     void draw() {
@@ -942,7 +961,8 @@ private:
         for (const auto& d : s.displays) {
             if (d.is_virtual) glass = &d;
         }
-        if (!glass || use_gdi_) {
+        // Not capturing if the last drawing did not show it (another section, scrolled away).
+        if (!glass || use_gdi_ || !std::exchange(glass_seen_, false)) {
             if (preview_.running()) preview_.stop();
             return;
         }
@@ -957,7 +977,6 @@ private:
                 return;
             }
         }
-        preview_.update(g_gfx.ctx);
     }
 
     // Copies the newest GDI picture of the virtual monitor into a D3D11 texture.
@@ -1389,6 +1408,7 @@ private:
     // Glass contents: the live picture of the virtual monitor, the cyan frame and the label chip.
     void draw_glass(ImDrawList* dl, ImVec2 a, ImVec2 c, bool streaming, const std::string& name) {
         dl->AddRectFilled(a, c, u32(palette_.canvas));
+        glass_seen_ = ImGui::IsRectVisible(a, c);
         ID3D11ShaderResourceView* v = preview_.running() ? preview_.view_for_width(c.x - a.x) : nullptr;
         if (use_gdi_) {
             sh_preview_wanted();
@@ -2311,6 +2331,7 @@ private:
     Clock::time_point pending_until_{};
     std::map<std::string, ImVec4> anim_;         // animated stage boxes (desktop x, y, w, h)
     bool animating_ = false;
+    bool glass_seen_ = true;
     float layout_aspect_ = 0.3f; // height / width of the drawn arrangement (last frame)
     MonitorPreview preview_;
     std::string preview_device_;
@@ -2434,23 +2455,38 @@ int run_gui() {
     if (settings.autostart) panel.start_server();
 
     bool done = false;
+    bool hidden = false;
+    auto active_until = Clock::now() + std::chrono::seconds(1);
+    Clock::time_point last_draw{};
     while (!done) {
-        // Redraw on input, otherwise ~8 times per second for the live numbers (cheap on the GPU).
-        // (~60 fps while the live picture runs or the stage animates).
-        MsgWaitForMultipleObjects(0, nullptr, FALSE,
-                                  IsIconic(hwnd) ? 500 : (panel.wants_fast_redraw() ? 15 : 120), QS_ALLINPUT);
+        // Drawing the window costs more than streaming: only when something changes. ~60 fps right after
+        // input (ImGui needs a few frames to settle) or while the stage animates, when the live picture
+        // brings a new one, and otherwise 4 times per second for the numbers.
+        const auto loop_start = Clock::now();
+        const bool busy = panel.animating() || loop_start < active_until;
+        const DWORD wait_ms = hidden ? 500 : (busy ? 15 : 240);
+        const HANDLE new_frame = panel.preview_event();
+        MsgWaitForMultipleObjects(1, &new_frame, FALSE, wait_ms, QS_ALLINPUT);
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            active_until = Clock::now() + std::chrono::milliseconds(300);
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
         panel.tick();
-        if (IsIconic(hwnd)) {
+        hidden = !window_on_screen(hwnd);
+        if (hidden) {
             panel.pause_preview();
             continue;
         }
+        const bool new_picture = panel.poll_preview();
+        if (!new_picture && !panel.animating() && Clock::now() >= active_until &&
+            Clock::now() - last_draw < std::chrono::milliseconds(230)) {
+            continue;
+        }
+        last_draw = Clock::now();
         if (g_resize_w && g_resize_h) {
             g_gfx.resize(g_resize_w, g_resize_h);
             g_resize_w = g_resize_h = 0;

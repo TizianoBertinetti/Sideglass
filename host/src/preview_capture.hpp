@@ -28,6 +28,9 @@ public:
     // Takes the newest captured frame, if any. Call on the UI thread once per drawn frame.
     bool update(ID3D11DeviceContext* ctx);
 
+    // Signalled when a new picture is ready: only when something changed on the monitor.
+    [[nodiscard]] HANDLE frame_event() const;
+
     // View of the mip level that best fits drawing the picture display_w pixels wide (nullptr
     // until the first frame arrives).
     [[nodiscard]] ID3D11ShaderResourceView* view_for_width(float display_w) const;
