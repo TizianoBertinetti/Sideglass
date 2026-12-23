@@ -1897,7 +1897,7 @@ private:
         const auto& vdd = s.vdd;
         const bool is_busy = !s.busy.empty();
         if (!vdd.driver_present) {
-            status_line(palette_.warn, "No hay monitor virtual: sin él, la tablet muestra una copia de tu pantalla. Instalalo desde Sistema.");
+            status_line(palette_.warn, "No hay monitor virtual: sin él no hay segunda pantalla. Instalalo desde Sistema, o elegí a mano una pantalla para copiar.");
         } else if (!vdd.active) {
             status_line(palette_.warn, "El monitor virtual está instalado pero apagado.");
             ImGui::BeginDisabled(is_busy);

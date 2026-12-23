@@ -1,4 +1,5 @@
 #include "updater.hpp"
+#include "update_check.hpp"
 
 #include "app_paths.hpp"
 #include "logic.hpp"
@@ -22,7 +23,7 @@ namespace fs = std::filesystem;
 constexpr wchar_t kDownloads[] = SIDEGLASS_TEST_DOWNLOADS;
 constexpr wchar_t kProtocol[] = L"=http";
 #else
-constexpr wchar_t kDownloads[] = L"https://github.com/TizianoBertinetti/twinscreen/releases/download";
+constexpr auto& kDownloads = kReleaseDownloads;
 constexpr wchar_t kProtocol[] = L"=https";
 #endif
 
