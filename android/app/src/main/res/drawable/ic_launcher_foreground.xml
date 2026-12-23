@@ -4,23 +4,25 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Left desktop display -->
+    <!-- Monitor -->
     <path
-        android:pathData="M24,38h28a4,4 0 0 1 4,4v22a4,4 0 0 1 -4,4H24a4,4 0 0 1 -4,-4V42a4,4 0 0 1 4,-4z"
-        android:strokeColor="#64748B"
-        android:strokeWidth="4.2"
+        android:pathData="M24.3,32.22h45.21v29.7h-45.21z"
+        android:strokeColor="#EEF1F4"
+        android:strokeWidth="3.96"
         android:strokeLineJoin="round" />
-    <!-- Right tablet display -->
     <path
-        android:pathData="M68,30h16a4,4 0 0 1 4,4v40a4,4 0 0 1 -4,4H68a4,4 0 0 1 -4,-4V34a4,4 0 0 1 4,-4z"
-        android:strokeColor="#F7F8F8"
-        android:strokeWidth="4.2"
-        android:strokeLineJoin="round" />
-    <!-- Cobalt cursor/arrow crossing the edge -->
+        android:pathData="M42.12,63.9L52.02,63.9L52.68,69.51L57.63,69.51L57.63,72.48L36.67,72.48L36.67,69.51L41.46,69.51z"
+        android:fillColor="#EEF1F4" />
+    <!-- Tablet, con el pedazo de escritorio que muestra -->
     <path
-        android:pathData="M43,54H71M71,54L62,45M71,54L62,63"
-        android:strokeColor="#60A5FA"
-        android:strokeWidth="4.8"
-        android:strokeLineCap="round"
+        android:pathData="M60.93,46.24h22.77v29.54h-22.77z"
+        android:fillColor="#0B0D10" />
+    <path
+        android:pathData="M62.91,48.23h8.58v15.68h-8.58z"
+        android:fillColor="#6FD8F2" />
+    <path
+        android:pathData="M60.93,46.24h22.77v29.54h-22.77z"
+        android:strokeColor="#EEF1F4"
+        android:strokeWidth="3.96"
         android:strokeLineJoin="round" />
 </vector>

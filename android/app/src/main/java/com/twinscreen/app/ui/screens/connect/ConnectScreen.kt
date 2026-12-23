@@ -176,37 +176,23 @@ private fun BrandHeader() {
     }
 }
 
+/** El monitor y, delante, la tablet: la franja de color es el pedazo de escritorio que muestra. */
 @Composable
 private fun SideglassLogoMark(modifier: Modifier = Modifier) {
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val primaryText = MaterialTheme.colorScheme.onBackground
+    val line = MaterialTheme.colorScheme.onBackground
+    val background = MaterialTheme.colorScheme.background
     val accent = MaterialTheme.colorScheme.primary
     Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val stroke = (w * 0.08f).coerceAtLeast(2f)
-        val radius = CornerRadius(w * 0.08f, w * 0.08f)
-        drawRoundRect(
-            color = muted,
-            topLeft = Offset(w * 0.06f, h * 0.24f),
-            size = Size(w * 0.50f, h * 0.44f),
-            cornerRadius = radius,
-            style = Stroke(width = stroke),
-        )
-        drawRoundRect(
-            color = primaryText,
-            topLeft = Offset(w * 0.62f, h * 0.14f),
-            size = Size(w * 0.32f, h * 0.70f),
-            cornerRadius = radius,
-            style = Stroke(width = stroke),
-        )
-        val cy = h * 0.48f
-        val x0 = w * 0.36f
-        val x1 = w * 0.72f
-        val aw = w * 0.14f
-        drawLine(accent, Offset(x0, cy), Offset(x1, cy), strokeWidth = stroke * 1.15f, cap = StrokeCap.Round)
-        drawLine(accent, Offset(x1, cy), Offset(x1 - aw, cy - aw), strokeWidth = stroke * 1.15f, cap = StrokeCap.Round)
-        drawLine(accent, Offset(x1, cy), Offset(x1 - aw, cy + aw), strokeWidth = stroke * 1.15f, cap = StrokeCap.Round)
+        val s = size.width
+        val stroke = Stroke(width = (s * 0.085f).coerceAtLeast(2f))
+        val radius = CornerRadius(s * 0.04f)
+        val tablet = Offset(s * 0.56f, s * 0.36f)
+        val tabletSize = Size(s * 0.40f, s * 0.52f)
+        drawRoundRect(line, Offset(s * 0.04f, s * 0.12f), Size(s * 0.70f, s * 0.50f), radius, style = stroke)
+        drawRect(line, Offset(s * 0.20f, s * 0.76f), Size(s * 0.27f, s * 0.09f))
+        drawRoundRect(background, tablet, tabletSize, radius)
+        drawRect(accent, Offset(s * 0.60f, s * 0.40f), Size(s * 0.18f, s * 0.26f))
+        drawRoundRect(line, tablet, tabletSize, radius, style = stroke)
     }
 }
 
