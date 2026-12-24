@@ -247,7 +247,7 @@ Al recrearse la superficie puede haber dos sesiones superpuestas. `sessionGenera
 | Cupo de handshakes lleno | Se descarta el más viejo de la IP que más ocupa (`handshake_to_drop()`) |
 | Red lenta | Con 2 cuadros pendientes se saltean codificaciones. Nunca se tira un cuadro ya codificado, porque los siguientes dependen de él |
 | Pérdida en Wi-Fi | La app sigue decodificando y pide un cuadro completo; repite el pedido cada 400 ms hasta que llega (`CleanFrameTracker`) |
-| Se desenchufa el cable USB | Tras un reintento, la app busca durante 8 s la misma PC en la red, por su clave, y sigue por Wi-Fi. Al enchufarlo de nuevo, la PC la devuelve al cable |
+| Se desenchufa el cable USB | Con el aviso de Android de que se sacó el cable (o tras un reintento fallido), la app busca durante 8 s la misma PC en la red, por su clave, y sigue por Wi-Fi. Al enchufarlo de nuevo, la PC la devuelve al cable |
 | TCP mudo | La PC manda un Ping cada 2 s sin tráfico; la app corta a los 10 s |
 | App muda en Wi-Fi | La PC cierra la sesión a los 10 s |
 | Cambio de resolución | Termina la sesión y la app reconecta |

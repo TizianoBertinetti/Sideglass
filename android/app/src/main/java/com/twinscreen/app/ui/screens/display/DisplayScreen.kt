@@ -1,6 +1,9 @@
 package com.twinscreen.app.ui.screens.display
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -56,6 +59,7 @@ import com.twinscreen.app.domain.model.StreamStats
 import com.twinscreen.app.ui.theme.SgOverlay
 import com.twinscreen.app.ui.theme.SgType
 import java.util.Locale
+import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -140,11 +144,47 @@ fun DisplayScreen(
         showHint = false
     }
 
-    LaunchedEffect(host, surface) {
+    val overUsb = host.ip == "127.0.0.1"
+    var cableOut by remember(host) { mutableStateOf(false) }
+
+    // Android tells at once that the cable is out; the connection itself takes up to 10 s to notice.
+    DisposableEffect(host) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                cableOut = true
+            }
+        }
+        if (overUsb) {
+            ContextCompat.registerReceiver(
+                context, receiver, IntentFilter(Intent.ACTION_POWER_DISCONNECTED), ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+        onDispose { if (overUsb) context.unregisterReceiver(receiver) }
+    }
+
+    /** Looks for the PC of this session on the Wi-Fi network and moves there. */
+    suspend fun goToWifi(): Boolean {
+        val keyId = hostKeyId.get()
+        if (keyId.isEmpty()) return false
+        reconnectingAttempt = null
+        searchingWifi = true
+        val wifiHost = try {
+            findOverWifi(keyId)
+        } finally {
+            searchingWifi = false
+        }
+        wifiHost?.let(onSwitchHost)
+        return wifiHost != null
+    }
+
+    LaunchedEffect(host, surface, cableOut) {
         val currentSurface = surface ?: return@LaunchedEffect
+        if (cableOut) {
+            if (!goToWifi()) onDisconnect("Se desconectó el cable y la PC no apareció por Wi-Fi")
+            return@LaunchedEffect
+        }
         var attempt = 0
         val maxRetries = 3
-        val overUsb = host.ip == "127.0.0.1"
         reconnectingAttempt = null
         while (isActive) {
             var lastError: String? = null
@@ -165,26 +205,14 @@ fun DisplayScreen(
             )
             if (!isActive) break
             attempt++
+            // The first retry tells a short cut from a dead link. Before giving up: a cable that stopped
+            // working can look like an old version (the handshake never gets an answer).
+            if (overUsb && attempt == 2 && goToWifi()) break
             // Pairing and version problems need the user. One retry only: over USB the key may still
             // be on its way when the app opens.
             if (attempt > maxRetries || (needsUser && attempt > 1)) {
                 onDisconnect(lastError ?: "Conexión perdida")
                 break
-            }
-            // The first retry tells a short cut from an unplugged cable: without it, port 55101 of the
-            // tablet itself refuses the connection at once.
-            if (overUsb && attempt == 2 && hostKeyId.get().isNotEmpty()) {
-                reconnectingAttempt = null
-                searchingWifi = true
-                val wifiHost = try {
-                    findOverWifi(hostKeyId.get())
-                } finally {
-                    searchingWifi = false
-                }
-                if (wifiHost != null) {
-                    onSwitchHost(wifiHost)
-                    break
-                }
             }
             reconnectingAttempt = attempt
             delay(if (overUsb && attempt == 1) 300 else 1500)
