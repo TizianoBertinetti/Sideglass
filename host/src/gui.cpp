@@ -288,6 +288,7 @@ void watcher_loop(Shared& sh) {
         }
         auto vdd = query_virtual_display();
         auto displays = enumerate_displays();
+        if (vdd.parked) std::erase_if(displays, [](const DisplayInfo& d) { return d.is_virtual; }); // waiting for a tablet
         std::vector<AdbDevice> devs;
         if (adb && code) adb->pair_wireless(*code);
         if (adb) devs = adb->devices();
@@ -1636,7 +1637,7 @@ private:
                 if (!dragging) dimensions(*g, a, c);
             } else {
                 dashed_rect(dl, a, c, u32(s.vdd.driver_present ? palette_.muted : palette_.warn, 0.9f), dp(5), dp(1.2f));
-                const char* l1 = s.vdd.driver_present ? "TABLET APAGADA" : "SIN MONITOR VIRTUAL";
+                const char* l1 = s.vdd.driver_present ? "SIN TABLET" : "SIN MONITOR VIRTUAL";
                 const float l1w = label_w(l1);
                 label(dl, ImVec2((a.x + c.x - l1w) * 0.5f, (a.y + c.y) * 0.5f - dp(6)), l1,
                       u32(s.vdd.driver_present ? palette_.muted : palette_.warn));
@@ -1888,7 +1889,7 @@ private:
             sum1 = "SIN MONITOR VIRTUAL";
             c1 = palette_.warn;
         } else if (!s.vdd.active) {
-            sum1 = "APAGADO";
+            sum1 = s.vdd.parked ? "EN PAUSA" : "APAGADO";
             if (!waits_off()) c1 = palette_.warn;
         } else {
             sum1 = std::format("{}×{} · {} HZ", s.vdd.current.width, s.vdd.current.height, s.vdd.current.hz);
@@ -1951,7 +1952,7 @@ private:
         if (!vdd.driver_present) {
             status_line(palette_.warn, "No hay monitor virtual: sin él no hay segunda pantalla. Instalalo desde Sistema, o elegí a mano una pantalla para copiar.");
         } else if (!vdd.active && waits_off()) {
-            status_line(palette_.muted, std::format("El monitor virtual está apagado. Al conectar la tablet se prende en {}×{} y en el mismo lado.",
+            status_line(palette_.muted, std::format("El monitor virtual está en pausa. Al conectar la tablet se prende en {}×{} y en el mismo lado.",
                                                     vdd.current.width, vdd.current.height));
         } else if (!vdd.active) {
             status_line(palette_.warn, "El monitor virtual está instalado pero apagado.");
@@ -2017,7 +2018,7 @@ private:
         }
 
         if (vdd.driver_present &&
-            ImGui::Checkbox("Apagar el monitor virtual cuando no hay tablet", &settings_.auto_display)) {
+            ImGui::Checkbox("Pausar el monitor virtual cuando no hay tablet", &settings_.auto_display)) {
             settings_changed();
         }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -32,14 +33,15 @@ constexpr DisplayPosition side_of(long px, long py, long pw, long ph, long vx, l
 
 struct VirtualDisplayStatus {
     bool driver_present = false;  // Virtual Display Driver adapter exists
-    bool active = false;          // attached to the desktop (extended)
+    bool active = false;          // attached to the desktop and reachable
+    bool parked = false;          // attached but out of reach (see park_virtual_display)
     std::wstring device;          // \\.\DISPLAYn
     DisplayMode current;
     DisplayPosition position = DisplayPosition::Right;
     std::vector<DisplayMode> modes; // unique sizes, largest first
 };
 
-// Apagado, current y position son los que tenía la última vez (a los que vuelve al prenderlo).
+// Apagado o estacionado, current y position son los que tenía la última vez (a los que vuelve al prenderlo).
 VirtualDisplayStatus query_virtual_display();
 
 // Dónde va el monitor virtual (vw x vh) a un lado del principal: pegado y centrado.
@@ -51,6 +53,40 @@ constexpr std::pair<long, long> origin_at(DisplayPosition pos, long px, long py,
         default: return {px + pw, py + (ph - vh) / 2};
     }
 }
+
+struct ScreenRect {
+    long x = 0, y = 0, w = 0, h = 0;
+};
+
+// Comparten un tramo de borde: el mouse puede pasar de una a la otra. Tocarse en la esquina no alcanza.
+constexpr bool share_edge(const ScreenRect& a, const ScreenRect& b) {
+    const long over_x = std::min(a.x + a.w, b.x + b.w) - std::max(a.x, b.x);
+    const long over_y = std::min(a.y + a.h, b.y + b.h) - std::max(a.y, b.y);
+    return (over_x >= 0 && over_y > 0) || (over_y >= 0 && over_x > 0);
+}
+
+// Lugar en diagonal a un monitor donde una pantalla de vw x vh no comparte borde con ninguno.
+inline std::optional<std::pair<long, long>> parking_spot(const std::vector<ScreenRect>& monitors, long vw, long vh) {
+    for (const auto& m : monitors) {
+        for (const auto& [x, y] : {std::pair{m.x + m.w, m.y + m.h}, std::pair{m.x - vw, m.y + m.h},
+                                   std::pair{m.x + m.w, m.y - vh}, std::pair{m.x - vw, m.y - vh}}) {
+            const ScreenRect spot{x, y, vw, vh};
+            if (std::none_of(monitors.begin(), monitors.end(), [&](const ScreenRect& o) { return share_edge(spot, o); })) {
+                return std::pair{x, y};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// Apagar o prender un monitor deja en negro un segundo a los demás; moverlo, no. Mientras el programa está
+// abierto y no hay tablet, el virtual espera en diagonal al principal, donde el mouse no llega.
+// turn_on_virtual_display() lo devuelve a su lado. Falla si no hay un lugar así: ahí queda apagarlo.
+bool park_virtual_display(std::string& err);
+
+// Pasa al monitor principal las ventanas que estén en el virtual estacionado (también las que se abran
+// ahí después). turn_on_virtual_display() devuelve las que sigan abiertas.
+void sweep_parked_windows();
 
 // Saca el monitor virtual del escritorio y recuerda su resolución y su lado; prenderlo los repone.
 // Sin permisos de administrador. No lo apaga si es el principal o el único.

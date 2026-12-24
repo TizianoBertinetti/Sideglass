@@ -1369,6 +1369,7 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
         constexpr auto kDisplayOffAfter = std::chrono::seconds(10);
         auto idle_since = Clock::now();
         bool idle_checked = false;
+        bool parked = false;
         while (!session_st.stop_requested()) {
             PairedClient paired;
             bool connected = false;
@@ -1382,6 +1383,7 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
             }
             if (!connected) {
                 if (session_st.stop_requested()) break;
+                if (parked) twinscreen::sweep_parked_windows();
                 if (idle_checked || Clock::now() - idle_since < kDisplayOffAfter) continue;
                 bool manages = false;
                 {
@@ -1391,9 +1393,11 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
                 if (!manages) continue;
                 idle_checked = true;
                 std::string off_err;
-                std::cout << (twinscreen::turn_off_virtual_display(off_err)
-                                  ? "[host] Sin tablet: monitor virtual apagado.\n"
-                                  : "[host] " + off_err + "\n");
+                if (!twinscreen::query_virtual_display().active && !twinscreen::query_virtual_display().parked) continue;
+                parked = twinscreen::park_virtual_display(off_err);
+                if (parked) std::cout << "[host] Sin tablet: monitor virtual fuera de alcance.\n";
+                else if (twinscreen::turn_off_virtual_display(off_err)) std::cout << "[host] Sin tablet: monitor virtual apagado.\n";
+                else std::cout << "[host] " << off_err << "\n";
                 continue;
             }
             struct IdleAgain { // however the session ends, the wait starts over
@@ -1404,6 +1408,7 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
                     checked = false;
                 }
             } idle_again{idle_since, idle_checked};
+            parked = false;
             // The configuration may have changed (GUI) and displays may have been added or re-arranged
             // since start-up (e.g. the virtual monitor was just extended): resolve both per session.
             HostConfig session_cfg;

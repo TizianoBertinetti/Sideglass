@@ -648,6 +648,18 @@ void test_display_side() {
             CHECK(side_of(0, 0, 1920, 1080, x, y, w, h) == pos); // al prenderlo vuelve al mismo lado
         }
     }
+    // Estacionado: en diagonal, sin compartir borde con ningún monitor.
+    const ScreenRect main{0, 0, 1920, 1080};
+    CHECK(share_edge(main, {1920, -60, 1920, 1200}));
+    CHECK(!share_edge(main, {1920, 1080, 1920, 1200}));
+    CHECK(share_edge(main, {1919, 1080, 1920, 1200}));
+    CHECK((parking_spot({main}, 1920, 1200) == std::pair{1920L, 1080L}));
+    for (const auto& other : {ScreenRect{1920, 0, 2560, 1440}, ScreenRect{-1280, 56, 1280, 1024}, ScreenRect{0, 1080, 1920, 1080}}) {
+        const std::vector<ScreenRect> two{main, other};
+        const auto spot = parking_spot(two, 1920, 1200);
+        CHECK(spot.has_value());
+        if (spot) CHECK(!share_edge({spot->first, spot->second, 1920, 1200}, main) && !share_edge({spot->first, spot->second, 1920, 1200}, other));
+    }
     HostConfig config;
     CHECK(!config.manages_display());
     config.auto_display = true;

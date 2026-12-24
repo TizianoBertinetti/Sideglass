@@ -12,6 +12,7 @@
 #include <initguid.h>
 #include <devpkey.h>
 #include <newdev.h>
+#include <dwmapi.h>
 #include <netlistmgr.h>
 #include <wrl/client.h>
 
@@ -462,6 +463,99 @@ std::optional<LastMonitor> load_last_monitor() {
     return m;
 }
 
+// Monitores del escritorio, sin contar ese.
+std::vector<ScreenRect> other_monitors(const std::wstring& device) {
+    std::vector<ScreenRect> out;
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd)) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 || device == dd.DeviceName) continue;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) continue;
+        out.push_back({dm.dmPosition.x, dm.dmPosition.y, static_cast<LONG>(dm.dmPelsWidth), static_cast<LONG>(dm.dmPelsHeight)});
+    }
+    return out;
+}
+
+// No se saca el virtual si es el principal o el único: el usuario se quedaría sin escritorio.
+bool can_leave_desktop(const std::wstring& device, std::string& err) {
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd)) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && device != dd.DeviceName) return true;
+    }
+    err = "El monitor virtual es el principal o el único: queda prendido.";
+    return false;
+}
+
+void move_display(const std::wstring& device, LONG x, LONG y) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    dm.dmPosition.x = x;
+    dm.dmPosition.y = y;
+    dm.dmFields = DM_POSITION;
+    ChangeDisplaySettingsExW(device.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+}
+
+HMONITOR monitor_of(const std::wstring& device) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &dm)) return nullptr;
+    return MonitorFromPoint(POINT{dm.dmPosition.x + 1, dm.dmPosition.y + 1}, MONITOR_DEFAULTTONULL);
+}
+
+// Ventanas que se pasaron al principal al estacionar. Solo la usa quien prende y estaciona (hilo de sesión)
+// o quien apaga cuando ese hilo ya terminó.
+std::vector<HWND> g_moved;
+
+struct MoveCtx {
+    HMONITOR from = nullptr;
+    HMONITOR to = nullptr;
+    std::vector<HWND> windows;
+};
+
+BOOL CALLBACK collect_window(HWND h, LPARAM lp) {
+    auto& ctx = *reinterpret_cast<MoveCtx*>(lp);
+    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(h, &wp)) return TRUE;
+    const HMONITOR at = IsIconic(h) ? MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONULL)
+                                    : MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+    if (at != ctx.from) return TRUE;
+    const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+    if ((style & WS_CAPTION) != WS_CAPTION && !(style & WS_THICKFRAME)) return TRUE; // barra de tareas, escritorio, avisos
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+    ctx.windows.push_back(h);
+    return TRUE;
+}
+
+// Misma posición relativa en el otro monitor, sin salirse, y maximizada o minimizada como estaba.
+bool move_window(HWND h, HMONITOR from, HMONITOR to) {
+    MONITORINFO a{}, b{};
+    a.cbSize = b.cbSize = sizeof(MONITORINFO);
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetMonitorInfoW(from, &a) || !GetMonitorInfoW(to, &b) || !GetWindowPlacement(h, &wp)) return false;
+    RECT& r = wp.rcNormalPosition;
+    const LONG w = std::min(r.right - r.left, b.rcWork.right - b.rcWork.left);
+    const LONG t = std::min(r.bottom - r.top, b.rcWork.bottom - b.rcWork.top);
+    const LONG x = std::clamp(b.rcWork.left + (r.left - a.rcWork.left), b.rcWork.left, b.rcWork.right - w);
+    const LONG y = std::clamp(b.rcWork.top + (r.top - a.rcWork.top), b.rcWork.top, b.rcWork.bottom - t);
+    r = {x, y, x + w, y + t};
+    const UINT show = wp.showCmd;
+    wp.flags |= WPF_ASYNCWINDOWPLACEMENT; // una ventana colgada no frena a SideGlass
+    if (show == SW_SHOWMAXIMIZED) {
+        wp.showCmd = SW_SHOWNOACTIVATE; // maximizada hay que soltarla para cambiarla de monitor
+        if (!SetWindowPlacement(h, &wp)) return false;
+        return ShowWindowAsync(h, SW_SHOWMAXIMIZED) != FALSE;
+    }
+    wp.showCmd = show == SW_SHOWMINIMIZED ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE;
+    return SetWindowPlacement(h, &wp) != FALSE;
+}
+
 } // namespace
 
 VirtualDisplayStatus query_virtual_display() {
@@ -489,7 +583,16 @@ VirtualDisplayStatus query_virtual_display() {
                                       static_cast<LONG>(dm.dmPelsWidth), static_cast<LONG>(dm.dmPelsHeight));
             }
         }
-        if (!attached) {
+        if (attached) {
+            const auto others = other_monitors(st.device);
+            const ScreenRect me{dm.dmPosition.x, dm.dmPosition.y, static_cast<LONG>(dm.dmPelsWidth),
+                                static_cast<LONG>(dm.dmPelsHeight)};
+            st.parked = !others.empty() && std::none_of(others.begin(), others.end(), [&](const ScreenRect& o) {
+                return share_edge(me, o);
+            });
+            if (st.parked) st.active = false;
+        }
+        if (!st.active) {
             if (const auto last = load_last_monitor()) {
                 st.current = last->mode;
                 st.position = last->position;
@@ -570,35 +673,81 @@ bool set_display_position(const std::wstring& device, DisplayPosition pos, std::
 
 bool turn_off_virtual_display(std::string& err) {
     const auto st = query_virtual_display();
-    if (!st.active) return true;
-    int others = 0;
-    DISPLAY_DEVICEW dd{};
-    dd.cb = sizeof(dd);
-    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd)) {
-        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) continue;
-        if (st.device != dd.DeviceName) ++others;
-        else if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) others = -100;
-    }
-    if (others <= 0) {
-        err = "El monitor virtual es el principal o el único: queda prendido.";
-        return false;
-    }
-    save_last_monitor({st.current, st.position});
+    if (!st.active && !st.parked) return true;
+    if (!can_leave_desktop(st.device, err)) return false;
+    if (st.active) save_last_monitor({st.current, st.position});
+    g_moved.clear(); // al apagarlo, Windows acomoda las ventanas solo
     DEVMODEW dm{}; // 0x0 = fuera del escritorio
     dm.dmSize = sizeof(dm);
     dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
     LONG r = ChangeDisplaySettingsExW(st.device.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
     if (r == DISP_CHANGE_SUCCESSFUL) r = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
-    if (r != DISP_CHANGE_SUCCESSFUL || query_virtual_display().active) {
+    const auto now = query_virtual_display();
+    if (r != DISP_CHANGE_SUCCESSFUL || now.active || now.parked) {
         err = std::format("Windows no apagó el monitor virtual (código {}).", r);
         return false;
     }
     return true;
 }
 
+bool park_virtual_display(std::string& err) {
+    const auto st = query_virtual_display();
+    if (st.parked || !st.active) return true;
+    if (!can_leave_desktop(st.device, err)) return false;
+    const auto spot = parking_spot(other_monitors(st.device), st.current.width, st.current.height);
+    if (!spot) {
+        err = "No hay una esquina libre para el monitor virtual.";
+        return false;
+    }
+    save_last_monitor({st.current, st.position});
+    move_display(st.device, spot->first, spot->second);
+    if (!query_virtual_display().parked) {
+        err = "Windows acomodó el monitor virtual en otro lugar.";
+        return false;
+    }
+    sweep_parked_windows();
+    return true;
+}
+
+void sweep_parked_windows() {
+    const auto st = query_virtual_display();
+    if (!st.parked) return;
+    MoveCtx ctx;
+    ctx.from = monitor_of(st.device);
+    ctx.to = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!ctx.from || ctx.from == ctx.to) return;
+    POINT cursor{};
+    if (GetCursorPos(&cursor) && MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL) == ctx.from) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(ctx.to, &mi)) {
+            SetCursorPos((mi.rcMonitor.left + mi.rcMonitor.right) / 2, (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2);
+        }
+    }
+    EnumWindows(collect_window, reinterpret_cast<LPARAM>(&ctx));
+    for (const HWND h : ctx.windows) {
+        if (!move_window(h, ctx.from, ctx.to)) continue;
+        if (std::find(g_moved.begin(), g_moved.end(), h) == g_moved.end()) g_moved.push_back(h);
+    }
+}
+
 bool turn_on_virtual_display(std::string& err) {
     auto st = query_virtual_display();
     if (st.active) return true;
+    LONG ax = 0, ay = 0, aw = 0, ah = 0;
+    if (st.parked && query_primary_rect(ax, ay, aw, ah)) {
+        const auto [x, y] = origin_at(st.position, ax, ay, aw, ah, st.current.width, st.current.height);
+        move_display(st.device, x, y);
+        if (query_virtual_display().active) {
+            const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+            const HMONITOR tablet = monitor_of(st.device);
+            for (const HWND h : g_moved) {
+                if (IsWindow(h) && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == primary) move_window(h, primary, tablet);
+            }
+            g_moved.clear();
+            return true;
+        }
+    }
     if (!st.driver_present) {
         err = "No hay monitor virtual instalado.";
         return false;
