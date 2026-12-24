@@ -13,8 +13,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class ConnectUiState(
     val discoveredHosts: List<HostEndpoint> = emptyList(),
@@ -36,6 +39,10 @@ class ConnectViewModel(
     private val pairing = PairingStore(application)
     private var discoveryJob: Job? = null
     private var inForeground = true
+
+    private companion object {
+        const val WIFI_SEARCH_MS = 8_000L
+    }
 
     private val _state = MutableStateFlow(
         ConnectUiState(
@@ -92,6 +99,14 @@ class ConnectViewModel(
         if (current != null && current.ip == host.ip && current.port == host.port) return
         _state.update { it.copy(activeConnection = host, errorMessage = null) }
         updateDiscovery()
+    }
+
+    /** The cable was unplugged: the same PC, by its pairing key, on the Wi-Fi network. */
+    suspend fun findOverWifi(keyId: String): HostEndpoint? = withTimeoutOrNull(WIFI_SEARCH_MS) {
+        discoveryClient.discoverHosts()
+            .mapNotNull { hosts -> hosts.firstOrNull { it.compatible && it.keyId == keyId } }
+            .catch { }
+            .firstOrNull()
     }
 
     fun connectManual() {

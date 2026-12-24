@@ -15,10 +15,8 @@
 
 namespace twinscreen {
 
-// Config.flags: el intra-refresh solo se anuncia si el encoder lo está haciendo de verdad. Si se
-// anuncia sin serlo, la app no pide IDR tras una pérdida y la imagen queda rota.
-[[nodiscard]] inline uint16_t config_flags(bool intra_refresh_active, bool hevc) {
-    return static_cast<uint16_t>((intra_refresh_active ? kConfigFlagIntraRefresh : 0) |
+[[nodiscard]] inline uint16_t config_flags(bool keep_decoding, bool hevc) {
+    return static_cast<uint16_t>((keep_decoding ? kConfigFlagIntraRefresh : 0) |
                                  (hevc ? kConfigFlagHevc : 0));
 }
 

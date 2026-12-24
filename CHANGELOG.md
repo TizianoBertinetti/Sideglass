@@ -37,6 +37,9 @@ Primera versión pensada para que la use otra persona.
 - Los equipos por USB se consultan al servidor de `adb` sin abrir un proceso cada segundo y medio.
 
 ### Arreglos
+- Por Wi-Fi ya no quedan restos de la imagen anterior: ante una pérdida, la tablet pide un cuadro completo hasta recibirlo,
+  y dejó de descartar cuadros cuando llegan varios juntos.
+- Al desenchufar el cable, la tablet busca la misma PC por Wi-Fi y sigue sola.
 - Si la tablet se desconectaba en medio de un arrastre, el botón del mouse quedaba apretado.
 - Al mover la tablet de lugar durante una sesión, los toques caían donde estaba antes.
 - La pantalla elegida se guarda por monitor: ya no cambia si Windows los reordena.

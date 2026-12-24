@@ -336,7 +336,7 @@ void test_qr() {
 void test_config_flags_and_versions() {
     CHECK(config_flags(false, false) == 0);
     CHECK(config_flags(true, false) == kConfigFlagIntraRefresh);
-    CHECK(config_flags(false, true) == kConfigFlagHevc); // Media Foundation no anuncia intra-refresh
+    CHECK(config_flags(false, true) == kConfigFlagHevc);
 
     CHECK(parse_version("v1.2.3") == (std::array<int, 3>{1, 2, 3}));
     CHECK(parse_version("0.5") == (std::array<int, 3>{0, 5, 0}));

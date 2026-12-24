@@ -73,7 +73,7 @@ uint32_t parse_bitrate(std::string_view text);
 std::string handshake_alert(HandshakeResult result, std::string_view ip, uint16_t client_version);
 
 // Capture+encode without a client, printing timings (diagnostics).
-int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const std::string& dump_path);
+int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, bool hevc, const std::string& dump_path);
 
 // Streaming server: listens on TCP, advertises itself for Wi-Fi discovery and serves one tablet at
 // a time on a background thread. The configuration can be changed while running; it is picked up

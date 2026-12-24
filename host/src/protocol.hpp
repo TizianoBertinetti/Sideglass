@@ -34,8 +34,9 @@ enum class PacketType : uint8_t {
 inline constexpr uint8_t kFrameFlagKeyFrame = 0x01;
 inline constexpr uint8_t kFrameFlagFecParity = 0x02;
 inline constexpr uint16_t kFecGroupSize = 6;
-// Config.flags bit 0: the encoder runs periodic intra refresh, so the client must keep decoding
-// after a loss (the picture heals within ~0.5 s) instead of waiting for an IDR.
+// Config.flags bit 0 (Wi-Fi): after a loss the client keeps decoding, with leftovers of the old picture,
+// while the complete frame it asked for arrives. The name is from when the encoder's intra refresh was
+// trusted to heal the picture; on AMD HEVC it does nothing.
 inline constexpr uint16_t kConfigFlagIntraRefresh = 0x0001;
 inline constexpr uint16_t kConfigFlagHevc = 0x0002;
 inline constexpr uint16_t kClientFlagHevc = 0x0002;

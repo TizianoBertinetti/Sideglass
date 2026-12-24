@@ -129,10 +129,8 @@ bool AmfH264Encoder::init(ID3D11Device* device, const EncoderConfig& cfg, bool b
         encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, true);
 
         if (cfg.intra_refresh) {
-            const amf_int64 total_ctbs = ((cfg.width + 63) / 64) * ((cfg.height + 63) / 64);
-            const amf_int64 frames = std::max<amf_int64>(1, cfg.fps / 2);
-            intra_refresh_active_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT,
-                                                          (total_ctbs + frames - 1) / frames) == AMF_OK;
+            // Sin INTRA_REFRESH_NUM_CTBS_PER_SLOT: la placa lo acepta y no refresca nada (medido en Renoir,
+            // un cuadro dañado seguía igual 3 s después). La imagen se repara con un cuadro completo.
             encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, static_cast<amf_int64>(0));
             encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, static_cast<amf_int64>(0));
         } else {
@@ -215,7 +213,7 @@ bool AmfH264Encoder::init(ID3D11Device* device, const EncoderConfig& cfg, bool b
     name_ = std::format("AMD AMF {} {}{} (runtime {}.{}.{})",
                         is_hevc ? "HEVC" : "H.264",
                         bgra_input ? "BGRA" : "NV12",
-                        cfg.intra_refresh ? " +intra-refresh" : "",
+                        intra_refresh_active_ ? " +intra-refresh" : "",
                         AMF_GET_MAJOR_VERSION(rt.version()),
                         AMF_GET_MINOR_VERSION(rt.version()),
                         AMF_GET_SUBMINOR_VERSION(rt.version()));

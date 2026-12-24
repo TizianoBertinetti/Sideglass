@@ -50,10 +50,12 @@ class TwinScreenStreamClient(
         private const val TYPE_REQUEST_KEYFRAME = 0x05
         private const val TYPE_CLIENT_HELLO = 0x06
         private const val FLAG_KEYFRAME = 0x01
-        private const val KEYFRAME_THROTTLE_MS = 250L
+        private const val KEYFRAME_THROTTLE_MS = 100L
         private const val READ_TIMEOUT_MS = 10_000
         private const val TYPE_FEEDBACK = 0x07
-        private const val CONFIG_FLAG_INTRA_REFRESH = 0x0001
+
+        /** Frames waiting for the decoder over Wi-Fi: about 90 ms at 90 fps. */
+        private const val DECODE_QUEUE = 8
         private const val CONFIG_FLAG_HEVC = 0x0002
         private const val CLIENT_FLAG_HEVC = 0x0002
         private const val FEEDBACK_INTERVAL_MS = 250L
@@ -291,7 +293,6 @@ class TwinScreenStreamClient(
             var height = 1040
             var targetFps = 60
             val decoderRef = AtomicReference<H264Decoder?>(null)
-            val intraRefreshRef = java.util.concurrent.atomic.AtomicBoolean(false)
             val awaitingKeyFrameRef = AtomicReference<java.util.concurrent.atomic.AtomicBoolean?>(null)
             val pendingReassemblerReset = java.util.concurrent.atomic.AtomicBoolean(false)
             val statsMetaRef = AtomicReference(Triple(width, height, targetFps))
@@ -314,18 +315,21 @@ class TwinScreenStreamClient(
                     val awaitingKeyFrame = java.util.concurrent.atomic.AtomicBoolean(true)
                     awaitingKeyFrameRef.set(awaitingKeyFrame)
 
+                    // After a loss the decoder keeps going (smooth, with leftovers) while the PC sends a
+                    // complete frame. Not every encoder heals the picture by itself.
+                    val clean = CleanFrameTracker()
+
                     class PendingFrame(val data: ByteArray, val size: Int, val isKeyFrame: Boolean)
 
-                    val framePool = java.util.concurrent.ArrayBlockingQueue<ByteArray>(3)
+                    // Wi-Fi delivers frames in small bunches. Each one depends on the previous, so all of
+                    // them are decoded; only a real pile-up drops one (and then a complete one is asked).
+                    val framePool = java.util.concurrent.ArrayBlockingQueue<ByteArray>(DECODE_QUEUE + 2)
                     val decodeChannel = Channel<PendingFrame>(
-                        capacity = 1,
+                        capacity = DECODE_QUEUE,
                         onBufferOverflow = BufferOverflow.DROP_OLDEST,
                         onUndeliveredElement = { dropped ->
                             framePool.offer(dropped.data)
-                            if (!intraRefreshRef.get()) {
-                                awaitingKeyFrame.set(true)
-                                sendRequestKeyFrame()
-                            }
+                            clean.onLoss()
                         },
                     )
 
@@ -346,10 +350,7 @@ class TwinScreenStreamClient(
                                             runCatching { sessionSocket.close() }
                                             break
                                         }
-                                        if (!intraRefreshRef.get()) {
-                                            awaitingKeyFrame.set(true)
-                                            sendRequestKeyFrame()
-                                        }
+                                        clean.onLoss()
                                     }
                                 }
                             } finally {
@@ -360,14 +361,12 @@ class TwinScreenStreamClient(
 
                     fun onLoss() {
                         dropsInWindow++
-                        if (!intraRefreshRef.get()) {
-                            awaitingKeyFrame.set(true)
-                            sendRequestKeyFrame()
-                        }
+                        clean.onLoss()
                     }
 
                     fun periodic() {
                         val now = System.currentTimeMillis()
+                        if (clean.shouldRequest(now)) sendRequestKeyFrame()
                         if (now - lastFeedbackMs >= FEEDBACK_INTERVAL_MS) {
                             val elapsed = now - lastFeedbackMs
                             lastQueueMs = delay.takeQueueDelayMs()
@@ -424,9 +423,8 @@ class TwinScreenStreamClient(
                                 UdpFrameReassembler.ReassemblyResult.FrameDropped -> onLoss()
                                 is UdpFrameReassembler.ReassemblyResult.Complete -> {
                                     bytesInWindow += res.size
-                                    if (res.hadGap && !res.isKeyFrame && !intraRefreshRef.get()) {
-                                        onLoss()
-                                    } else if (decoderRef.get() != null) {
+                                    if (res.isKeyFrame) clean.onKeyFrame() else if (res.hadGap) onLoss()
+                                    if (decoderRef.get() != null) {
                                         val copyBuf = framePool.poll()?.takeIf { it.size >= res.size }
                                             ?: ByteArray(maxOf(res.size, 256 * 1024))
                                         System.arraycopy(res.data, 0, copyBuf, 0, res.size)
@@ -470,7 +468,6 @@ class TwinScreenStreamClient(
                             height = input.readUnsignedShort()
                             targetFps = input.readUnsignedShort()
                             val cfgFlags = input.readUnsignedShort()
-                            intraRefreshRef.set((cfgFlags and CONFIG_FLAG_INTRA_REFRESH) != 0)
                             if (payloadLen > 8) {
                                 input.skipBytes(payloadLen - 8)
                             }

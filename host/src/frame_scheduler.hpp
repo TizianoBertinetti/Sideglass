@@ -16,7 +16,7 @@ namespace twinscreen {
 //   deja huecos de 22 ms, y un repetido ahí retrasa el cuadro real que viene atrás.
 // - Pasado kRefine la imagen ya está nítida: alcanza con un refresco cada kIdleGap, que casi no usa la
 //   placa ni la batería de la tablet. Si se perdió un cuadro por Wi-Fi, refine() vuelve al ritmo alto
-//   (el intra-refresh repara la imagen de a partes, a lo largo de varios cuadros).
+//   (el cuadro completo que la repara sale más borroso y se afina en los siguientes).
 class FrameScheduler {
 public:
     using Clock = std::chrono::steady_clock;

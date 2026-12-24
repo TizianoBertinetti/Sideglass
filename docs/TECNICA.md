@@ -192,7 +192,7 @@ Cada registro descifrado lleva un solo paquete: encabezado de 12 bytes (`TWNS`, 
 
 | Tipo | Nombre | Sentido | Contenido |
 |---|---|---|---|
-| `0x01` | Config | PC a app | Ancho, alto, fps y flags (bit 0: intra-refresh, bit 1: HEVC) |
+| `0x01` | Config | PC a app | Ancho, alto, fps y flags (bit 0: seguir decodificando tras una pérdida, bit 1: HEVC) |
 | `0x02` | VideoFrame | PC a app | Un cuadro completo Annex-B |
 | `0x03` | Touch | App a PC | Acción, x, y. Acciones: 0 bajar, 1 mover, 2 soltar, 3 clic derecho, 4 rueda |
 | `0x04` | Ping | PC a app | Vacío |
@@ -246,8 +246,8 @@ Al recrearse la superficie puede haber dos sesiones superpuestas. `sessionGenera
 | Handshake incompleto | La PC corta a los 4 s; la app espera como mucho 8 s por cada lectura del handshake |
 | Cupo de handshakes lleno | Se descarta el más viejo de la IP que más ocupa (`handshake_to_drop()`) |
 | Red lenta | Con 2 cuadros pendientes se saltean codificaciones. Nunca se tira un cuadro ya codificado, porque los siguientes dependen de él |
-| Pérdida en Wi-Fi con intra-refresh | La app sigue decodificando; la imagen se renueva por franjas en unos 0,5 s |
-| Pérdida sin intra-refresh | La app espera un cuadro clave y lo pide |
+| Pérdida en Wi-Fi | La app sigue decodificando y pide un cuadro completo; repite el pedido cada 400 ms hasta que llega (`CleanFrameTracker`) |
+| Se desenchufa el cable USB | Tras un reintento, la app busca durante 8 s la misma PC en la red, por su clave, y sigue por Wi-Fi. Al enchufarlo de nuevo, la PC la devuelve al cable |
 | TCP mudo | La PC manda un Ping cada 2 s sin tráfico; la app corta a los 10 s |
 | App muda en Wi-Fi | La PC cierra la sesión a los 10 s |
 | Cambio de resolución | Termina la sesión y la app reconecta |
@@ -408,7 +408,7 @@ ctest --test-dir host/build -C Release
 - No hay audio, teclado, multitáctil ni presión. El host acepta clic derecho, pero la app actual no tiene un gesto que lo mande.
 - Los puertos están fijos en la ventana, el firewall y el túnel USB. `--port` cambia solo el servidor de consola.
 - El descubrimiento y el video usan solo IPv4. El barrido de la app supone una subred `/24`.
-- Media Foundation no hace intra-refresh.
+- El refresco gradual (*intra-refresh*) de AMD en HEVC no hace nada: en una Radeon integrada (Renoir) un cuadro dañado seguía igual 3 segundos después. Por eso las pérdidas se reparan con un cuadro completo. En H.264 y NVENC no está medido.
 
 **Deuda**
 

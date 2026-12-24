@@ -80,6 +80,7 @@ struct CliOptions {
     int bench_seconds = 0;
     bool bench_raw = false;
     bool bench_intra = false;
+    bool bench_hevc = false;
     std::string dump_path;
 };
 
@@ -117,6 +118,7 @@ CliOptions parse_args(int argc, char* argv[]) {
             o.bench_seconds = std::max(1, std::stoi(next()));
         } else if (arg == "--bench-raw") o.bench_raw = true;
         else if (arg == "--bench-intra") o.bench_intra = true;
+        else if (arg == "--bench-hevc") o.bench_hevc = true;
         else if (arg == "--dump") o.dump_path = next();
         else throw std::runtime_error(std::format("Opcion desconocida: {}", arg));
     }
@@ -145,7 +147,7 @@ int run_cli(int argc, char* argv[]) {
         return 0;
     }
     if (o.bench_seconds > 0) {
-        return twinscreen::run_bench(o.cfg, o.bench_seconds, o.bench_raw, o.bench_intra, o.dump_path);
+        return twinscreen::run_bench(o.cfg, o.bench_seconds, o.bench_raw, o.bench_intra, o.bench_hevc, o.dump_path);
     }
 
     twinscreen::HostServer server;

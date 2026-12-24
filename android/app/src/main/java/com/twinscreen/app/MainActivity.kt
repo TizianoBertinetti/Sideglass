@@ -110,6 +110,8 @@ class MainActivity : ComponentActivity() {
                     DisplayScreen(
                         host = activeHost,
                         onDisconnect = { err -> vm.disconnect(err) },
+                        findOverWifi = vm::findOverWifi,
+                        onSwitchHost = vm::connectToHost,
                     )
                 } else {
                     ConnectScreen(

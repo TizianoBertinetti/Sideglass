@@ -70,6 +70,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 fun DisplayScreen(
     host: HostEndpoint,
     onDisconnect: (String?) -> Unit,
+    findOverWifi: suspend (keyId: String) -> HostEndpoint?,
+    onSwitchHost: (HostEndpoint) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var surface by remember { mutableStateOf<Surface?>(null) }
@@ -78,12 +80,14 @@ fun DisplayScreen(
     var showHint by remember { mutableStateOf(true) }
     var touchEnabled by remember { mutableStateOf(true) }
     var reconnectingAttempt by remember { mutableStateOf<Int?>(null) }
+    var searchingWifi by remember { mutableStateOf(false) }
+    val hostKeyId = remember { AtomicReference("") }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
 
     val context = LocalContext.current
     val streamClient = remember {
         val store = PairingStore(context)
-        TwinScreenStreamClient(physicalScreenMm(context), store::key)
+        TwinScreenStreamClient(physicalScreenMm(context), { id -> store.key(id)?.also { hostKeyId.set(id) } })
     }
     val actionChannel = remember { Channel<Triple<Int, Int, Int>>(Channel.UNLIMITED) }
     val pendingMove = remember { AtomicReference<Pair<Int, Int>?>(null) }
@@ -140,6 +144,8 @@ fun DisplayScreen(
         val currentSurface = surface ?: return@LaunchedEffect
         var attempt = 0
         val maxRetries = 3
+        val overUsb = host.ip == "127.0.0.1"
+        reconnectingAttempt = null
         while (isActive) {
             var lastError: String? = null
             var needsUser = false
@@ -165,8 +171,23 @@ fun DisplayScreen(
                 onDisconnect(lastError ?: "Conexión perdida")
                 break
             }
+            // The first retry tells a short cut from an unplugged cable: without it, port 55101 of the
+            // tablet itself refuses the connection at once.
+            if (overUsb && attempt == 2 && hostKeyId.get().isNotEmpty()) {
+                reconnectingAttempt = null
+                searchingWifi = true
+                val wifiHost = try {
+                    findOverWifi(hostKeyId.get())
+                } finally {
+                    searchingWifi = false
+                }
+                if (wifiHost != null) {
+                    onSwitchHost(wifiHost)
+                    break
+                }
+            }
             reconnectingAttempt = attempt
-            delay(1500)
+            delay(if (overUsb && attempt == 1) 300 else 1500)
         }
     }
 
@@ -380,9 +401,9 @@ fun DisplayScreen(
             )
         }
 
-        if (reconnectingAttempt != null) {
+        if (reconnectingAttempt != null || searchingWifi) {
             Text(
-                text = "RECONECTANDO · ${reconnectingAttempt}/3",
+                text = if (searchingWifi) "SIN CABLE · BUSCANDO LA PC POR WI-FI" else "RECONECTANDO · ${reconnectingAttempt}/3",
                 color = SgOverlay.warn,
                 style = SgType.title,
                 modifier = Modifier

@@ -476,7 +476,7 @@ std::string handshake_alert(HandshakeResult result, std::string_view ip, uint16_
     }
 }
 
-int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const std::string& dump_path) {
+int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, bool hevc, const std::string& dump_path) {
     const auto selected = pick_best_display(enumerate_displays(), cfg.requested_display, cfg.requested_display_id);
     if (!selected) {
         std::cerr << "[bench] display not found" << std::endl;
@@ -490,7 +490,8 @@ int run_bench(const HostConfig& cfg, int seconds, bool raw, bool intra, const st
     twinscreen::ClientHello no_limits{};
     no_limits.max_width = 8192;
     no_limits.max_height = 8192; // bench: native size unless --width/--height
-    if (!p.init(bcfg, no_limits, intra, cfg.bitrate_bps, twinscreen::VideoCodec::H264, err)) {
+    if (!p.init(bcfg, no_limits, intra, cfg.bitrate_bps,
+                hevc ? twinscreen::VideoCodec::Hevc : twinscreen::VideoCodec::H264, err)) {
         std::cerr << "[bench] " << err << "\n";
         return 1;
     }
@@ -680,8 +681,8 @@ void serve_client(
     }
     std::cout << std::format("[host] Video transport: {}\n", use_udp ? "UDP (Wi-Fi)" : "TCP (USB/LAN)");
 
-    // 3. Build the pipeline. Wi-Fi gets intra refresh and starts at a conservative bitrate that the
-    //    rate controller raises while the link keeps up.
+    // 3. Build the pipeline. Wi-Fi starts at a conservative bitrate that the rate
+    //    controller raises while the link keeps up.
     const uint32_t max_bitrate = cfg.bitrate_bps;
     const uint32_t start_bitrate = use_udp ? std::min<uint32_t>(max_bitrate, 6'000'000) : max_bitrate;
     const auto requested_codec =
@@ -720,7 +721,7 @@ void serve_client(
         .width = pipeline.width,
         .height = pipeline.height,
         .fps = cfg.fps,
-        .flags = twinscreen::config_flags(use_udp && pipeline.encoder->intra_refresh_active(),
+        .flags = twinscreen::config_flags(use_udp,
                                           pipeline.encoder->codec() == twinscreen::VideoCodec::Hevc),
     };
     const auto cfg_payload = twinscreen::encode_config(stream_cfg);
@@ -1062,7 +1063,11 @@ void serve_client(
         }
         const Clock::time_point t1 = Clock::now();
         if (is_new_frame) sched.mark_dirty(t1);
-        if (frames_lost.exchange(false, std::memory_order_relaxed)) sched.refine(t1);
+        if (frames_lost.exchange(false, std::memory_order_relaxed)) {
+            sched.refine(t1);
+            // El informe cubre los últimos 250 ms: si ya salió un cuadro completo, habla de una pérdida anterior.
+            if (t1 - last_idr > std::chrono::milliseconds(600)) keyframe_requested.store(true, std::memory_order_release);
+        }
 
         // Adaptive bitrate (Wi-Fi): apply what RateController decided, and close silent dead UDP peers.
         if (use_udp) {
@@ -1082,7 +1087,7 @@ void serve_client(
         }
 
         bool force_idr = false;
-        const auto idr_gap = use_udp ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(200);
+        const auto idr_gap = use_udp ? std::chrono::milliseconds(400) : std::chrono::milliseconds(200);
         if (keyframe_requested.load(std::memory_order_acquire) && t1 - last_idr >= idr_gap) {
             force_idr = true;
         }
