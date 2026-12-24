@@ -93,6 +93,8 @@ El proveedor guarda la clave en un hilo aparte, así que puede no estar lista cu
 
 Por Wi-Fi cambia el comienzo: la app escanea el QR (o se escribe el código), encuentra la PC con el descubrimiento de la sección 5.1 y elige la clave por el identificador que anuncia la PC.
 
+**El monitor virtual acompaña a la tablet.** Con `auto_display` (activado por defecto), el hilo de sesión lo prende cuando una tablet ya emparejada se conecta, antes de elegir la pantalla, y lo apaga tras 10 segundos sin ninguna. Ese margen evita que un corte breve o «Reconectar ahora» lo apaguen y prendan. También se apaga al detener, al cerrar la ventana y al apagar Windows. No se toca si se transmite un monitor físico, ni si el virtual es el principal o el único. Si el programa se cierra de golpe, queda prendido hasta la próxima vez que se abra.
+
 ### 3.2 Un cuadro de video, del escritorio a la tablet
 
 1. **Aceptar.** `HostServer::Impl::run()` acepta la conexión y corre el handshake en un hilo corto. Solo un cliente autenticado llega a `serve_client()`.
@@ -130,6 +132,7 @@ No hay base de datos ni servidor propio.
 | `%LOCALAPPDATA%\SideGlass\setup.log` | Pasos de la configuración con administrador | `system_setup.cpp` |
 | `SideGlass.apk` (junto al exe) | App Android suelta; se borra sola tras instalarla y se descarga de nuevo si falta | `package.ps1` / `download_apk()` en `updater.cpp` |
 | `%LOCALAPPDATA%\SideGlass\platform-tools\adb.exe` | `adb` descargado desde la visita guiada si faltaba en el equipo | `download_adb()` en `updater.cpp` |
+| `%LOCALAPPDATA%\SideGlass\monitor.txt` | Resolución y lado del monitor virtual al apagarlo, para reponerlos | `turn_off_virtual_display()` en `system_setup.cpp` |
 | `C:\VirtualDisplayDriver\vdd_settings.xml` | Resoluciones del monitor virtual (archivo del driver) | `write_vdd_settings()` |
 | `HKLM\SOFTWARE\SideGlass` | Marcas de lo que agregó el setup, para poder sacarlo | `system_setup.cpp` |
 | Preferencias `sideglass_pairing` (app) | Claves de las PC, cifradas con Android Keystore | `PairingStore.kt` |

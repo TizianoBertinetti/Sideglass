@@ -71,6 +71,7 @@ struct Settings {
     int encoder = 0;     // 0 auto, 1 AMF, 2 Media Foundation, 3 NVENC
     std::string display_id; // vacío = automática (monitor virtual)
     bool keep_hdr = false;
+    bool auto_display = true; // virtual monitor on only while a tablet is connected
     bool auto_usb = true;  // open the app on the tablet when it is plugged in
     bool autostart = true; // start the server when the window opens
     int theme = 0;         // 0 auto (Windows), 1 dark, 2 light
@@ -130,6 +131,7 @@ Settings load_settings() {
         else if (k == "bitrate_mbps") s.bitrate_mbps = std::clamp(v, 4, 50);
         else if (k == "encoder") s.encoder = std::clamp(v, 0, 3);
         else if (k == "keep_hdr") s.keep_hdr = v != 0;
+        else if (k == "auto_display") s.auto_display = v != 0;
         else if (k == "auto_usb") s.auto_usb = v != 0;
         else if (k == "autostart") s.autostart = v != 0;
         else if (k == "theme") s.theme = std::clamp(v, 0, 2);
@@ -149,6 +151,7 @@ void save_settings(const Settings& s) {
     std::ofstream f(settings_path(), std::ios::trunc);
     f << "fps=" << s.fps << "\nbitrate_mbps=" << s.bitrate_mbps << "\nencoder=" << s.encoder
       << "\ndisplay_id=" << s.display_id << "\nkeep_hdr=" << (s.keep_hdr ? 1 : 0)
+      << "\nauto_display=" << (s.auto_display ? 1 : 0)
       << "\nauto_usb=" << (s.auto_usb ? 1 : 0) << "\nautostart=" << (s.autostart ? 1 : 0)
       << "\ntheme=" << s.theme << "\ntablet_w_mm=" << s.tablet_w_mm << "\ntablet_h_mm=" << s.tablet_h_mm
       << "\ntablet_max_w=" << s.tablet_max_w << "\ntablet_max_h=" << s.tablet_max_h
@@ -166,6 +169,7 @@ HostConfig to_config(const Settings& s) {
                                : EncoderBackend::Auto;
     c.requested_display_id = s.display_id;
     c.keep_hdr = s.keep_hdr;
+    c.auto_display = s.auto_display;
     c.key = s.key;
     return c;
 }
@@ -733,6 +737,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SYSCOMMAND:
             if ((wp & 0xfff0) == SC_KEYMENU) return 0; // no ALT menu
             break;
+        case WM_ENDSESSION: // Windows se apaga con SideGlass abierto: que no arranque con el monitor prendido
+            if (wp && load_settings().auto_display) {
+                std::string err;
+                turn_off_virtual_display(err);
+            }
+            return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -794,7 +804,16 @@ public:
             Adb adb(*adb_path);
             for (const auto& s : serials) adb.remove_reverse(s, kDefaultStreamPort);
         });
+        if (waits_off()) {
+            post_task("Apagando el monitor virtual", [] {
+                std::string err;
+                if (!turn_off_virtual_display(err)) std::cout << "[gui] " << err << "\n";
+            });
+        }
     }
+
+    // The virtual monitor is off on purpose while there is no tablet.
+    bool waits_off() const { return to_config(settings_).manages_display(); }
 
     void restart_server() {
         server_.stop();
@@ -1373,7 +1392,7 @@ private:
             v.push_back(std::move(g));
             glass = static_cast<int>(v.size()) - 1;
             if (tw > 0 && th > 0 && (v.back().real_w > v.back().real_h) != (tw > th)) std::swap(tw, th);
-            pos = DisplayPosition::Right;
+            pos = s.vdd.position;
         }
         StageBox& g = v[static_cast<size_t>(glass)];
         const StageBox& p = v[static_cast<size_t>(prim)];
@@ -1621,6 +1640,11 @@ private:
                 const float l1w = label_w(l1);
                 label(dl, ImVec2((a.x + c.x - l1w) * 0.5f, (a.y + c.y) * 0.5f - dp(6)), l1,
                       u32(s.vdd.driver_present ? palette_.muted : palette_.warn));
+                if (s.vdd.driver_present && waits_off()) {
+                    const char* l2 = "SE PRENDE SOLA";
+                    const float l2w = label_w(l2);
+                    if (l2w + dp(16) < c.x - a.x) label(dl, ImVec2((a.x + c.x - l2w) * 0.5f, (a.y + c.y) * 0.5f + dp(10)), l2, u32(palette_.muted, 0.8f));
+                }
             }
         }
 
@@ -1643,7 +1667,7 @@ private:
         dl->AddCircleFilled(ImVec2(p0.x + dp(30), by + dp(5.5f)), dp(3), u32(dev_col));
         label(dl, ImVec2(p0.x + dp(40), by), dev_text, u32(dev_col));
 
-        if (!glass_live && s.vdd.driver_present) {
+        if (!glass_live && s.vdd.driver_present && !waits_off()) {
             const char* bl = "EXTENDER ESCRITORIO";
             const float bw = label_w(bl) + dp(24);
             const ImVec2 q0(p1.x - dp(26) - bw, by - dp(8));
@@ -1793,7 +1817,9 @@ private:
             detail = "Tocá INICIAR. Por USB la app se abre sola en la tablet; por Wi-Fi abrí SideGlass en la tablet y elegí esta PC.";
         } else if (st.state == LiveStats::State::Waiting) {
             detail = "Esperando que la tablet se conecte por USB o Wi-Fi.";
-            if (settings_.display_id.empty() && std::none_of(s.displays.begin(), s.displays.end(),
+            if (s.vdd.driver_present && !s.vdd.active && waits_off()) {
+                detail += " El monitor virtual se prende en ese momento.";
+            } else if (settings_.display_id.empty() && std::none_of(s.displays.begin(), s.displays.end(),
                                                       [](const DisplayInfo& d) { return d.is_virtual; })) {
                 detail += " No hay monitor virtual: no se transmite ninguna pantalla hasta que lo configures o "
                           "elijas una en «Pantalla a capturar».";
@@ -1863,7 +1889,7 @@ private:
             c1 = palette_.warn;
         } else if (!s.vdd.active) {
             sum1 = "APAGADO";
-            c1 = palette_.warn;
+            if (!waits_off()) c1 = palette_.warn;
         } else {
             sum1 = std::format("{}×{} · {} HZ", s.vdd.current.width, s.vdd.current.height, s.vdd.current.hz);
         }
@@ -1924,6 +1950,9 @@ private:
         const bool is_busy = !s.busy.empty();
         if (!vdd.driver_present) {
             status_line(palette_.warn, "No hay monitor virtual: sin él no hay segunda pantalla. Instalalo desde Sistema, o elegí a mano una pantalla para copiar.");
+        } else if (!vdd.active && waits_off()) {
+            status_line(palette_.muted, std::format("El monitor virtual está apagado. Al conectar la tablet se prende en {}×{} y en el mismo lado.",
+                                                    vdd.current.width, vdd.current.height));
         } else if (!vdd.active) {
             status_line(palette_.warn, "El monitor virtual está instalado pero apagado.");
             ImGui::BeginDisabled(is_busy);
@@ -1985,6 +2014,11 @@ private:
                 dim_text(std::format("La tablet decodifica hasta {}×{}: esta resolución se escala antes de enviarla.",
                                      limits.max_width, limits.max_height));
             }
+        }
+
+        if (vdd.driver_present &&
+            ImGui::Checkbox("Apagar el monitor virtual cuando no hay tablet", &settings_.auto_display)) {
+            settings_changed();
         }
 
         ImGui::Dummy(ImVec2(0, dp(4)));
@@ -2872,6 +2906,10 @@ int run_gui() {
 
     ShowWindow(hwnd, SW_HIDE);
     server.stop();
+    if (!panel.restart_updated() && panel.waits_off()) {
+        std::string off_err;
+        turn_off_virtual_display(off_err);
+    }
     {
         std::lock_guard lock(shared.mtx);
         shared.quit = true;

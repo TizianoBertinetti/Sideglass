@@ -19,6 +19,11 @@ struct HostConfig {
     uint16_t discovery_port = kDefaultDiscoveryPort;
     std::optional<int> requested_display; // nullopt = auto (prefers the virtual display)
     std::string requested_display_id;     // same, by monitor (what the GUI saves); wins over the index
+    // The virtual display is only ours to switch if it is the one being streamed.
+    [[nodiscard]] bool manages_display() const {
+        return auto_display && !requested_display &&
+               (requested_display_id.empty() || requested_display_id.find("MTT1337") != std::string::npos);
+    }
     [[nodiscard]] bool display_chosen() const { return requested_display.has_value() || !requested_display_id.empty(); }
     int selected_display_index = 0;
     uint16_t width = 0;  // 0 = native resolution of the captured display (fitted to the decoder)
@@ -27,6 +32,7 @@ struct HostConfig {
     uint32_t bitrate_bps = 20'000'000;
     EncoderBackend encoder = EncoderBackend::Auto;
     bool keep_hdr = false; // do not switch the virtual display to SDR
+    bool auto_display = false; // virtual display on only while a tablet is connected
     Key key{};             // pairing key; the server does not start without it
 };
 

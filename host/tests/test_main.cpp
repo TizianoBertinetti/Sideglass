@@ -4,6 +4,7 @@
 //   sideglass_tests --interop        acepta una conexión en 127.0.0.1 para el test de Kotlin
 //   sideglass_tests --bench          costo del cifrado por cuadro a 50 Mbps y 90 fps
 #include "frame_scheduler.hpp"
+#include "host_server.hpp"
 #include "logic.hpp"
 #include "net_raii.hpp"
 #include "protocol.hpp"
@@ -22,6 +23,8 @@
 #include <map>
 #include <sstream>
 #include <thread>
+
+#undef small // lo define rpcndr.h
 
 using namespace twinscreen;
 using namespace std::chrono_literals;
@@ -639,6 +642,20 @@ void test_display_side() {
     CHECK(side_of(0, 0, 1920, 1080, -1920, -60, 1920, 1200) == DisplayPosition::Left);
     CHECK(side_of(0, 0, 1920, 1080, 0, -1200, 1920, 1200) == DisplayPosition::Top);
     CHECK(side_of(0, 0, 1920, 1080, 0, 1080, 1920, 1200) == DisplayPosition::Bottom);
+    for (const DisplayPosition pos : {DisplayPosition::Right, DisplayPosition::Left, DisplayPosition::Top, DisplayPosition::Bottom}) {
+        for (const auto [w, h] : {std::pair{1920L, 1200L}, std::pair{1280L, 800L}, std::pair{2560L, 1600L}}) {
+            const auto [x, y] = origin_at(pos, 0, 0, 1920, 1080, w, h);
+            CHECK(side_of(0, 0, 1920, 1080, x, y, w, h) == pos); // al prenderlo vuelve al mismo lado
+        }
+    }
+    HostConfig config;
+    CHECK(!config.manages_display());
+    config.auto_display = true;
+    CHECK(config.manages_display());
+    config.requested_display_id = R"(\\?\DISPLAY#SAN2206#5&4c0409e&0&UID260)";
+    CHECK(!config.manages_display()); // se transmite un monitor físico: el virtual no se toca
+    config.requested_display_id = R"(\\?\DISPLAY#MTT1337#1&28a6823a&0&UID256)";
+    CHECK(config.manages_display());
     // Más ancha que el monitor: arriba y abajo empieza más a la izquierda que él.
     CHECK(side_of(0, 0, 1280, 1024, -320, -1200, 1920, 1200) == DisplayPosition::Top);
     CHECK(side_of(0, 0, 1280, 1024, -320, 1024, 1920, 1200) == DisplayPosition::Bottom);

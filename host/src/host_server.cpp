@@ -4,6 +4,7 @@
 #include "discovery.hpp"
 #include "dxgi_capture.hpp"
 #include "net_raii.hpp"
+#include "system_setup.hpp"
 #include "app_paths.hpp"
 #include "frame_scheduler.hpp"
 #include "logic.hpp"
@@ -1280,7 +1281,10 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
     const auto displays = enumerate_displays();
     print_displays(displays);
     const auto selected = pick_best_display(displays, cfg.requested_display, cfg.requested_display_id);
-    if (!selected) {
+    VirtualDisplayStatus off; // turned off until a tablet connects
+    if (cfg.manages_display()) off = query_virtual_display();
+    const bool waits_off = off.driver_present && !off.active;
+    if (!selected && !waits_off) {
         err = "No se encontro la pantalla elegida.";
         return false;
     }
@@ -1288,8 +1292,8 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
         err = "Falta la clave de emparejamiento.";
         return false;
     }
-    const bool may_stream = selected->is_virtual || cfg.display_chosen();
-    if (!may_stream) {
+    const bool may_stream = !waits_off && (selected->is_virtual || cfg.display_chosen());
+    if (!may_stream && !waits_off) {
         std::cout << "[host] " << kNoDisplayAlert << "\n";
     }
 
@@ -1323,8 +1327,8 @@ bool HostServer::start(const HostConfig& cfg, std::string& err) {
             impl_->stats.display = std::format("{} {}x{}", selected->device_name, selected->width, selected->height);
         }
     }
-    const uint16_t adv_w = cfg.width ? cfg.width : selected->width;
-    const uint16_t adv_h = cfg.height ? cfg.height : selected->height;
+    const uint16_t adv_w = cfg.width ? cfg.width : (waits_off ? off.current.width : selected->width);
+    const uint16_t adv_h = cfg.height ? cfg.height : (waits_off ? off.current.height : selected->height);
     impl_->thread = std::jthread([this, srv = std::move(server), adv_w, adv_h](std::stop_token st) mutable {
         impl_->run(st, std::move(srv), adv_w, adv_h);
     });
@@ -1361,20 +1365,55 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
 
     std::jthread session_thread([&](std::stop_token session_st) {
         ComGuard session_com;
+        // Margen para que la tablet se conecte al abrir, o vuelva tras un corte, sin apagar y prender el monitor.
+        constexpr auto kDisplayOffAfter = std::chrono::seconds(10);
+        auto idle_since = Clock::now();
+        bool idle_checked = false;
         while (!session_st.stop_requested()) {
             PairedClient paired;
+            bool connected = false;
             {
                 std::unique_lock lock(ready_mtx);
-                if (!ready_cv.wait(lock, session_st, [&] { return ready.has_value(); })) break;
-                paired = std::move(*ready);
-                ready.reset();
+                connected = ready_cv.wait_for(lock, session_st, std::chrono::seconds(1), [&] { return ready.has_value(); });
+                if (connected) {
+                    paired = std::move(*ready);
+                    ready.reset();
+                }
             }
+            if (!connected) {
+                if (session_st.stop_requested()) break;
+                if (idle_checked || Clock::now() - idle_since < kDisplayOffAfter) continue;
+                bool manages = false;
+                {
+                    std::lock_guard lock(mtx);
+                    manages = cfg.manages_display();
+                }
+                if (!manages) continue;
+                idle_checked = true;
+                std::string off_err;
+                std::cout << (twinscreen::turn_off_virtual_display(off_err)
+                                  ? "[host] Sin tablet: monitor virtual apagado.\n"
+                                  : "[host] " + off_err + "\n");
+                continue;
+            }
+            struct IdleAgain { // however the session ends, the wait starts over
+                Clock::time_point& since;
+                bool& checked;
+                ~IdleAgain() {
+                    since = Clock::now();
+                    checked = false;
+                }
+            } idle_again{idle_since, idle_checked};
             // The configuration may have changed (GUI) and displays may have been added or re-arranged
             // since start-up (e.g. the virtual monitor was just extended): resolve both per session.
             HostConfig session_cfg;
             {
                 std::lock_guard lock(mtx);
                 session_cfg = cfg;
+            }
+            if (session_cfg.manages_display()) {
+                std::string on_err;
+                if (!twinscreen::turn_on_virtual_display(on_err)) std::cerr << "[host] " << on_err << "\n";
             }
             const auto now_sel = pick_best_display(enumerate_displays(), session_cfg.requested_display,
                                                    session_cfg.requested_display_id);

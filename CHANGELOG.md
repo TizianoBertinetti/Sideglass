@@ -26,6 +26,8 @@ Primera versión pensada para que la use otra persona.
 ### Video
 - Codificador nativo de NVIDIA (NVENC), con latencia ultra baja e intra-refresh. Sin probar todavía en una placa NVIDIA.
 - El programa abre también en Windows N, que no trae Media Foundation.
+- El monitor virtual se prende al conectar la tablet y se apaga 10 segundos después de que se va, al detener
+  o al cerrar. Vuelve con la misma resolución y en el mismo lado. Se puede desactivar en Pantalla.
 - La tablet a la derecha ya no se dibuja arriba cuando es más alta que el monitor.
 - Mover la tablet de lado ya no puede dejar la imagen congelada: ante cualquier error la captura se vuelve a abrir.
 - El límite de FPS se respeta: antes con 60 podían salir 85. Los cuadros repetidos ya no atrasan a los nuevos.

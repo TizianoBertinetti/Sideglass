@@ -436,6 +436,34 @@ std::filesystem::path setup_log_path() {
     return app_data_dir() / "setup.log";
 }
 
+namespace {
+
+// Resolución y lado del monitor virtual la última vez que se apagó.
+struct LastMonitor {
+    DisplayMode mode;
+    DisplayPosition position = DisplayPosition::Right;
+};
+
+std::filesystem::path last_monitor_path() {
+    return app_data_dir() / "monitor.txt";
+}
+
+void save_last_monitor(const LastMonitor& m) {
+    std::ofstream(last_monitor_path(), std::ios::trunc)
+        << m.mode.width << ' ' << m.mode.height << ' ' << m.mode.hz << ' ' << static_cast<int>(m.position) << '\n';
+}
+
+std::optional<LastMonitor> load_last_monitor() {
+    std::ifstream f(last_monitor_path());
+    LastMonitor m;
+    int side = 0;
+    if (!(f >> m.mode.width >> m.mode.height >> m.mode.hz >> side) || !m.mode.width || !m.mode.height) return std::nullopt;
+    m.position = static_cast<DisplayPosition>(std::clamp(side, 0, 3));
+    return m;
+}
+
+} // namespace
+
 VirtualDisplayStatus query_virtual_display() {
     VirtualDisplayStatus st;
     DISPLAY_DEVICEW dd{};
@@ -459,6 +487,12 @@ VirtualDisplayStatus query_virtual_display() {
             if (attached && query_primary_rect(px, py, pw, ph)) {
                 st.position = side_of(px, py, pw, ph, dm.dmPosition.x, dm.dmPosition.y,
                                       static_cast<LONG>(dm.dmPelsWidth), static_cast<LONG>(dm.dmPelsHeight));
+            }
+        }
+        if (!attached) {
+            if (const auto last = load_last_monitor()) {
+                st.current = last->mode;
+                st.position = last->position;
             }
         }
         for (DWORD m = 0;; ++m) {
@@ -517,24 +551,9 @@ bool set_display_position(const std::wstring& device, DisplayPosition pos, std::
     }
     const LONG vw = static_cast<LONG>(dm.dmPelsWidth);
     const LONG vh = static_cast<LONG>(dm.dmPelsHeight);
-    switch (pos) {
-        case DisplayPosition::Right:
-            dm.dmPosition.x = px + pw;
-            dm.dmPosition.y = py + (ph - vh) / 2;
-            break;
-        case DisplayPosition::Left:
-            dm.dmPosition.x = px - vw;
-            dm.dmPosition.y = py + (ph - vh) / 2;
-            break;
-        case DisplayPosition::Top:
-            dm.dmPosition.x = px + (pw - vw) / 2;
-            dm.dmPosition.y = py - vh;
-            break;
-        case DisplayPosition::Bottom:
-            dm.dmPosition.x = px + (pw - vw) / 2;
-            dm.dmPosition.y = py + ph;
-            break;
-    }
+    const auto [x, y] = origin_at(pos, px, py, pw, ph, vw, vh);
+    dm.dmPosition.x = x;
+    dm.dmPosition.y = y;
     dm.dmFields = DM_POSITION;
     const LONG r1 = ChangeDisplaySettingsExW(device.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
     if (r1 != DISP_CHANGE_SUCCESSFUL) {
@@ -547,6 +566,69 @@ bool set_display_position(const std::wstring& device, DisplayPosition pos, std::
         return false;
     }
     return true;
+}
+
+bool turn_off_virtual_display(std::string& err) {
+    const auto st = query_virtual_display();
+    if (!st.active) return true;
+    int others = 0;
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd)) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) continue;
+        if (st.device != dd.DeviceName) ++others;
+        else if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) others = -100;
+    }
+    if (others <= 0) {
+        err = "El monitor virtual es el principal o el único: queda prendido.";
+        return false;
+    }
+    save_last_monitor({st.current, st.position});
+    DEVMODEW dm{}; // 0x0 = fuera del escritorio
+    dm.dmSize = sizeof(dm);
+    dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+    LONG r = ChangeDisplaySettingsExW(st.device.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+    if (r == DISP_CHANGE_SUCCESSFUL) r = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+    if (r != DISP_CHANGE_SUCCESSFUL || query_virtual_display().active) {
+        err = std::format("Windows no apagó el monitor virtual (código {}).", r);
+        return false;
+    }
+    return true;
+}
+
+bool turn_on_virtual_display(std::string& err) {
+    auto st = query_virtual_display();
+    if (st.active) return true;
+    if (!st.driver_present) {
+        err = "No hay monitor virtual instalado.";
+        return false;
+    }
+    LONG px = 0, py = 0, pw = 0, ph = 0;
+    if (st.current.width && st.current.height && query_primary_rect(px, py, pw, ph)) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        dm.dmPelsWidth = st.current.width;
+        dm.dmPelsHeight = st.current.height;
+        dm.dmDisplayFrequency = st.current.hz;
+        dm.dmBitsPerPel = 32;
+        const auto [x, y] = origin_at(st.position, px, py, pw, ph, st.current.width, st.current.height);
+        dm.dmPosition.x = x;
+        dm.dmPosition.y = y;
+        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                      (st.current.hz ? DM_DISPLAYFREQUENCY : 0);
+        if (ChangeDisplaySettingsExW(st.device.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) ==
+            DISP_CHANGE_SUCCESSFUL) {
+            ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+        }
+    }
+    // Primera vez, o Windows no aceptó lo recordado: que extienda el escritorio como él quiera.
+    if (!query_virtual_display().active && !extend_displays(err)) return false;
+    for (int i = 0; i < 30; ++i) { // tarda un instante en aparecer
+        if (query_virtual_display().active) return true;
+        Sleep(100);
+    }
+    err = "Windows no prendió el monitor virtual.";
+    return false;
 }
 
 bool extend_displays(std::string& err) {

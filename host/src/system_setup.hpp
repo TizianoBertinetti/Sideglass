@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace twinscreen {
@@ -38,7 +39,23 @@ struct VirtualDisplayStatus {
     std::vector<DisplayMode> modes; // unique sizes, largest first
 };
 
+// Apagado, current y position son los que tenía la última vez (a los que vuelve al prenderlo).
 VirtualDisplayStatus query_virtual_display();
+
+// Dónde va el monitor virtual (vw x vh) a un lado del principal: pegado y centrado.
+constexpr std::pair<long, long> origin_at(DisplayPosition pos, long px, long py, long pw, long ph, long vw, long vh) {
+    switch (pos) {
+        case DisplayPosition::Left: return {px - vw, py + (ph - vh) / 2};
+        case DisplayPosition::Top: return {px + (pw - vw) / 2, py - vh};
+        case DisplayPosition::Bottom: return {px + (pw - vw) / 2, py + ph};
+        default: return {px + pw, py + (ph - vh) / 2};
+    }
+}
+
+// Saca el monitor virtual del escritorio y recuerda su resolución y su lado; prenderlo los repone.
+// Sin permisos de administrador. No lo apaga si es el principal o el único.
+bool turn_off_virtual_display(std::string& err);
+bool turn_on_virtual_display(std::string& err);
 
 // Changes the resolution of a display (no admin needed). Persists in the registry.
 bool set_display_mode(const std::wstring& device, const DisplayMode& mode, std::string& err);
