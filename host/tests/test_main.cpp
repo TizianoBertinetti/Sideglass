@@ -204,7 +204,9 @@ HandshakeResult handshake_with(const std::function<void(SOCKET)>& app) {
     auto pair = loopback_pair();
     std::thread client([&] {
         app(pair.client.get());
-        shutdown(pair.client.get(), SD_BOTH);
+        // Solo la salida: cortar también la entrada con datos sin leer resetea la conexión y el host
+        // puede perder lo que se le mandó.
+        shutdown(pair.client.get(), SD_SEND);
     });
     SessionKeys keys;
     const auto result = server_handshake(pair.server.get(), test_key(), 500ms, keys);
