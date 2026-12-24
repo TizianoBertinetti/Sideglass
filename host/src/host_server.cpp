@@ -1370,12 +1370,13 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
         auto idle_since = Clock::now();
         bool idle_checked = false;
         bool parked = false;
+        auto swept = Clock::now();
         while (!session_st.stop_requested()) {
             PairedClient paired;
             bool connected = false;
             {
                 std::unique_lock lock(ready_mtx);
-                connected = ready_cv.wait_for(lock, session_st, std::chrono::seconds(1), [&] { return ready.has_value(); });
+                connected = ready_cv.wait_for(lock, session_st, std::chrono::milliseconds(parked ? 50 : 1000), [&] { return ready.has_value(); });
                 if (connected) {
                     paired = std::move(*ready);
                     ready.reset();
@@ -1383,7 +1384,12 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
             }
             if (!connected) {
                 if (session_st.stop_requested()) break;
-                if (parked) twinscreen::sweep_parked_windows();
+                if (parked) {
+                    twinscreen::hold_cursor();
+                    if (Clock::now() - swept < std::chrono::seconds(1)) continue;
+                    swept = Clock::now();
+                    twinscreen::sweep_parked_windows();
+                }
                 if (idle_checked || Clock::now() - idle_since < kDisplayOffAfter) continue;
                 bool manages = false;
                 {
@@ -1419,6 +1425,8 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
             if (session_cfg.manages_display()) {
                 std::string on_err;
                 if (!twinscreen::turn_on_virtual_display(on_err)) std::cerr << "[host] " << on_err << "\n";
+            } else {
+                twinscreen::release_cursor();
             }
             const auto now_sel = pick_best_display(enumerate_displays(), session_cfg.requested_display,
                                                    session_cfg.requested_display_id);

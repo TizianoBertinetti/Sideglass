@@ -509,6 +509,14 @@ HMONITOR monitor_of(const std::wstring& device) {
 // o quien apaga cuando ese hilo ya terminó.
 std::vector<HWND> g_moved;
 
+// Rectángulo que abarca los demás monitores mientras el virtual está estacionado. Mismo dueño que g_moved.
+std::optional<RECT> g_fence;
+POINT g_last_cursor{};
+
+bool inside(const RECT& in, const RECT& out) {
+    return in.left >= out.left && in.top >= out.top && in.right <= out.right && in.bottom <= out.bottom;
+}
+
 struct MoveCtx {
     HMONITOR from = nullptr;
     HMONITOR to = nullptr;
@@ -672,6 +680,7 @@ bool set_display_position(const std::wstring& device, DisplayPosition pos, std::
 }
 
 bool turn_off_virtual_display(std::string& err) {
+    release_cursor();
     const auto st = query_virtual_display();
     if (!st.active && !st.parked) return true;
     if (!can_leave_desktop(st.device, err)) return false;
@@ -709,9 +718,36 @@ bool park_virtual_display(std::string& err) {
     return true;
 }
 
+void hold_cursor() {
+    if (!g_fence) return;
+    RECT now{};
+    // Un juego puede tener su propio límite, más chico: ese se respeta.
+    if (GetClipCursor(&now) && !inside(now, *g_fence)) ClipCursor(&*g_fence);
+    POINT p{};
+    if (!GetCursorPos(&p)) return;
+    if (PtInRect(&*g_fence, p)) g_last_cursor = p;
+    else SetCursorPos(g_last_cursor.x, g_last_cursor.y);
+}
+
+void release_cursor() {
+    if (!g_fence) return;
+    RECT now{};
+    if (GetClipCursor(&now) && EqualRect(&now, &*g_fence)) ClipCursor(nullptr);
+    g_fence.reset();
+}
+
 void sweep_parked_windows() {
     const auto st = query_virtual_display();
-    if (!st.parked) return;
+    if (!st.parked) {
+        release_cursor();
+        return;
+    }
+    RECT all{LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN};
+    for (const auto& m : other_monitors(st.device)) {
+        all = {std::min(all.left, m.x), std::min(all.top, m.y), std::max(all.right, m.x + m.w), std::max(all.bottom, m.y + m.h)};
+    }
+    if (all.left < all.right) g_fence = all;
+    hold_cursor();
     MoveCtx ctx;
     ctx.from = monitor_of(st.device);
     ctx.to = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -732,6 +768,7 @@ void sweep_parked_windows() {
 }
 
 bool turn_on_virtual_display(std::string& err) {
+    release_cursor();
     auto st = query_virtual_display();
     if (st.active) return true;
     LONG ax = 0, ay = 0, aw = 0, ah = 0;

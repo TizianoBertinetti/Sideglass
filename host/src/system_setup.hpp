@@ -88,6 +88,12 @@ bool park_virtual_display(std::string& err);
 // ahí después). turn_on_virtual_display() devuelve las que sigan abiertas.
 void sweep_parked_windows();
 
+// Con «Facilitar el movimiento del cursor entre pantallas» (activado de fábrica) el mouse salta a un monitor
+// aunque no comparta borde. Mientras el virtual está estacionado, lo limita a los demás. Windows quita el
+// límite al cambiar de ventana, así que hay que llamarla seguido.
+void hold_cursor();
+void release_cursor();
+
 // Saca el monitor virtual del escritorio y recuerda su resolución y su lado; prenderlo los repone.
 // Sin permisos de administrador. No lo apaga si es el principal o el único.
 bool turn_off_virtual_display(std::string& err);
