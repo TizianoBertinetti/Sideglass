@@ -36,4 +36,5 @@ DESIGN.md
 HANDOFF.md
 PROJECT_STATUS.md
 /docs/*
+!/docs/TECNICA.md
 !/docs/capturas/
