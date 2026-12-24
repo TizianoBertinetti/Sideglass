@@ -22,7 +22,7 @@ Todo se maneja desde un solo programa, `SideGlass.exe`, que instala la app para 
 
 ## Descargar e instalar
 
-Todavía no hay una release publicada; la versión actual del código es la 0.5.0. Cuando exista, estará en la sección **Releases** del repositorio. Mientras tanto se puede compilar (ver más abajo).
+Todavía no hay una release publicada; la versión actual del código es la 0.5.0. Cuando exista, estará en [Releases](https://github.com/TizianoBertinetti/sideglass/releases). Mientras tanto se puede compilar (ver más abajo).
 
 1. En **Releases**, bajá `SideGlass-<versión>-windows-x64.zip` y `SHA256SUMS.txt`. El exe todavía no tiene firma digital: Windows puede mostrar un aviso de SmartScreen, y `LEEME-SMARTSCREEN.txt` explica cómo seguir. Un zip que termina en `-NO-PUBLICAR` lleva una app Android de depuración.
 2. Comprobá la descarga (PowerShell) y compará con `SHA256SUMS.txt`:
@@ -106,7 +106,7 @@ ctest --test-dir host/build -C Release
 .\host\build\Release\sideglass_tests.exe --bench    # costo del cifrado por cuadro
 ```
 
-Hay 16 pruebas en C++ (protocolo, handshake, emparejamiento, setup del driver, ritmo de cuadros y actualización) y 28 tests de JVM en la app (seguridad, interoperabilidad con el host, reensamblado UDP y estimación de demora). No cubren la captura, los codificadores, la interfaz ni la instalación real del driver.
+Hay 17 pruebas en C++ (protocolo, handshake, emparejamiento, setup del driver, ritmo de cuadros, actualización y visita guiada) y 28 tests de JVM en la app (seguridad, interoperabilidad con el host, reensamblado UDP y estimación de demora). No cubren la captura, los codificadores, la interfaz ni la instalación real del driver.
 
 Medido en la PC de desarrollo: AMF codifica un cuadro en unos 4,2 ms y Media Foundation en unos 7,5 ms (`--bench`, 2026-12-17); cifrar un cuadro de 69 KB cuesta menos de 0,1 ms en el percentil 99. **No se midió la latencia total ni el cifrado en la tablet.**
 
@@ -120,7 +120,7 @@ La versión sale del archivo `VERSION`. Una etiqueta `v<versión>` dispara el wo
 - Con Media Foundation no hay intra-refresh: en Wi-Fi, después de una pérdida la app pide un cuadro clave y la imagen puede congelarse hasta que llega.
 - La calidad por Wi-Fi depende de la red; conviene la PC conectada por cable al router.
 - Descubrimiento y video solo por IPv4.
-- La versión 0.5.0 (emparejamiento, cifrado y setup nuevo) se verificó con tests automáticos, **no se probó todavía en una tablet real ni en una PC limpia**.
+- La versión 0.5.0 se usó por USB, con el cifrado nuevo, en una Redmi Pad SE. **Falta probar** en equipos reales el Wi-Fi de esta versión, la instalación de la app desde la visita guiada y la del driver en una PC limpia.
 
 ## Datos y privacidad
 
@@ -140,7 +140,7 @@ La versión sale del archivo `VERSION`. Una etiqueta `v<versión>` dispara el wo
 
 ## Reportar un problema
 
-Abrí un *issue* en el repositorio con la versión, la GPU, el modelo de la tablet y el registro (**Sistema → Abrir carpeta de registros**: `sideglass.log`, `sideglass.anterior.log`, `stats.log`, `setup.log`). Revisalos antes de adjuntarlos: incluyen direcciones IP locales y el nombre de la PC, y algún mensaje de error o un registro de una versión anterior puede incluir rutas con tu nombre de usuario de Windows.
+Abrí un [issue](https://github.com/TizianoBertinetti/sideglass/issues) con la versión, la GPU, el modelo de la tablet y el registro (**Sistema → Abrir carpeta de registros**: `sideglass.log`, `sideglass.anterior.log`, `stats.log`, `setup.log`). Revisalos antes de adjuntarlos: incluyen direcciones IP locales y el nombre de la PC, y algún mensaje de error o un registro de una versión anterior puede incluir rutas con tu nombre de usuario de Windows.
 
 | Síntoma | Qué mirar |
 |---|---|
