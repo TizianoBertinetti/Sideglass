@@ -457,12 +457,8 @@ VirtualDisplayStatus query_virtual_display() {
                           static_cast<uint16_t>(dm.dmDisplayFrequency)};
             LONG px = 0, py = 0, pw = 0, ph = 0;
             if (attached && query_primary_rect(px, py, pw, ph)) {
-                const LONG vx = dm.dmPosition.x;
-                const LONG vy = dm.dmPosition.y;
-                if (vx < px) st.position = DisplayPosition::Left;
-                else if (vy < py) st.position = DisplayPosition::Top;
-                else if (vy >= py + ph) st.position = DisplayPosition::Bottom;
-                else st.position = DisplayPosition::Right;
+                st.position = side_of(px, py, pw, ph, dm.dmPosition.x, dm.dmPosition.y,
+                                      static_cast<LONG>(dm.dmPelsWidth), static_cast<LONG>(dm.dmPelsHeight));
             }
         }
         for (DWORD m = 0;; ++m) {

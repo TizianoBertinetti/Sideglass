@@ -579,11 +579,15 @@ bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
         return true;
     }
 
-    if (hr == DXGI_ERROR_ACCESS_LOST) {
-        std::cerr << "[dxgi] Desktop duplication access lost, recreating...\n";
+    // Mover el monitor puede cortar la captura con un cuadro tomado: ahí Windows no dice ACCESS_LOST sino
+    // INVALID_CALL, y lo repite para siempre. Con cualquier error se vuelve a abrir.
+    if (FAILED(hr)) {
+        std::cerr << std::format("[dxgi] Desktop duplication lost (0x{:08X}), recreating...\n", static_cast<uint32_t>(hr));
         std::string err;
         if (!create_duplication(err)) {
             std::cerr << "[dxgi] Recreate failed: " << err << "\n";
+            // Placa reiniciada: con este dispositivo ya no se puede, hay que armar la sesión de nuevo.
+            if (FAILED(device_->GetDeviceRemovedReason())) needs_reinit_ = true;
             return false;
         }
         if (has_valid_frame_ && poll_cursor_changed()) {
@@ -599,11 +603,6 @@ bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
             is_new_frame = true;
         }
         return has_valid_frame_;
-    }
-
-    if (FAILED(hr)) {
-        std::cerr << std::format("[dxgi] AcquireNextFrame failed (0x{:08X})\n", static_cast<uint32_t>(hr));
-        return false;
     }
 
     bool desktop_updated = (frame_info.LastPresentTime.QuadPart != 0) || !has_valid_frame_;

@@ -19,6 +19,16 @@ struct DisplayMode {
 
 enum class DisplayPosition { Right, Left, Top, Bottom };
 
+// Lado del monitor principal (p*) en el que está el virtual (v*). Mira el borde y no solo la esquina: una
+// tablet más alta que el monitor, centrada a la derecha, empieza más arriba que él y no por eso está arriba.
+constexpr DisplayPosition side_of(long px, long py, long pw, long ph, long vx, long vy, long vw, long vh) {
+    if (vx >= px + pw) return DisplayPosition::Right;
+    if (vx + vw <= px) return DisplayPosition::Left;
+    if (vy + vh <= py) return DisplayPosition::Top;
+    if (vy >= py + ph) return DisplayPosition::Bottom;
+    return DisplayPosition::Right;
+}
+
 struct VirtualDisplayStatus {
     bool driver_present = false;  // Virtual Display Driver adapter exists
     bool active = false;          // attached to the desktop (extended)

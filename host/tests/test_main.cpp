@@ -9,6 +9,7 @@
 #include "protocol.hpp"
 #include "qr.hpp"
 #include "secure.hpp"
+#include "system_setup.hpp"
 #include "tour.hpp"
 
 #include <algorithm>
@@ -632,6 +633,17 @@ void test_tour() {
     }
 }
 
+void test_display_side() {
+    // Monitor de 1920x1080 y tablet de 1920x1200 centrada en cada lado (como la deja set_display_position).
+    CHECK(side_of(0, 0, 1920, 1080, 1920, -60, 1920, 1200) == DisplayPosition::Right);
+    CHECK(side_of(0, 0, 1920, 1080, -1920, -60, 1920, 1200) == DisplayPosition::Left);
+    CHECK(side_of(0, 0, 1920, 1080, 0, -1200, 1920, 1200) == DisplayPosition::Top);
+    CHECK(side_of(0, 0, 1920, 1080, 0, 1080, 1920, 1200) == DisplayPosition::Bottom);
+    // Más ancha que el monitor: arriba y abajo empieza más a la izquierda que él.
+    CHECK(side_of(0, 0, 1280, 1024, -320, -1200, 1920, 1200) == DisplayPosition::Top);
+    CHECK(side_of(0, 0, 1280, 1024, -320, 1024, 1920, 1200) == DisplayPosition::Bottom);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -663,6 +675,7 @@ int main(int argc, char* argv[]) {
     test_frame_pacing();
     test_update_files();
     test_tour();
+    test_display_side();
     if (g_failures == 0) std::cout << "OK\n";
     return g_failures == 0 ? 0 : 1;
 }
