@@ -1390,6 +1390,17 @@ void HostServer::Impl::run(std::stop_token st, UniqueSocket server, uint16_t adv
             if (!connected) {
                 if (session_st.stop_requested()) break;
                 if (parked) {
+                    bool still = false;
+                    {
+                        std::lock_guard lock(mtx);
+                        still = cfg.manages_display();
+                    }
+                    if (!still) { // se destildó «Pausar el monitor virtual» o se eligió otra pantalla
+                        std::string on_err;
+                        if (!twinscreen::turn_on_virtual_display(on_err)) std::cerr << "[host] " << on_err << "\n";
+                        parked = false;
+                        continue;
+                    }
                     twinscreen::hold_cursor();
                     if (Clock::now() - swept < std::chrono::seconds(1)) continue;
                     swept = Clock::now();

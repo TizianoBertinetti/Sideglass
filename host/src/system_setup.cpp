@@ -21,6 +21,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -505,11 +506,13 @@ HMONITOR monitor_of(const std::wstring& device) {
     return MonitorFromPoint(POINT{dm.dmPosition.x + 1, dm.dmPosition.y + 1}, MONITOR_DEFAULTTONULL);
 }
 
-// Ventanas que se pasaron al principal al estacionar. Solo la usa quien prende y estaciona (hilo de sesión)
-// o quien apaga cuando ese hilo ya terminó.
+// Prender, estacionar y apagar llegan del hilo de sesión, de las tareas de la ventana y del cierre de Windows.
+std::recursive_mutex g_parking;
+
+// Ventanas que se pasaron al principal al estacionar. Se toca con g_parking.
 std::vector<HWND> g_moved;
 
-// Rectángulo que abarca los demás monitores mientras el virtual está estacionado. Mismo dueño que g_moved.
+// Rectángulo que abarca los demás monitores mientras el virtual está estacionado. Se toca con g_parking.
 std::optional<RECT> g_fence;
 POINT g_last_cursor{};
 
@@ -680,6 +683,7 @@ bool set_display_position(const std::wstring& device, DisplayPosition pos, std::
 }
 
 bool turn_off_virtual_display(std::string& err) {
+    std::lock_guard lock(g_parking);
     release_cursor();
     const auto st = query_virtual_display();
     if (!st.active && !st.parked) return true;
@@ -700,6 +704,7 @@ bool turn_off_virtual_display(std::string& err) {
 }
 
 bool park_virtual_display(std::string& err) {
+    std::lock_guard lock(g_parking);
     const auto st = query_virtual_display();
     if (st.parked || !st.active) return true;
     if (!can_leave_desktop(st.device, err)) return false;
@@ -719,6 +724,7 @@ bool park_virtual_display(std::string& err) {
 }
 
 void hold_cursor() {
+    std::lock_guard lock(g_parking);
     if (!g_fence) return;
     RECT now{};
     // Un juego puede tener su propio límite, más chico: ese se respeta.
@@ -730,6 +736,7 @@ void hold_cursor() {
 }
 
 void release_cursor() {
+    std::lock_guard lock(g_parking);
     if (!g_fence) return;
     RECT now{};
     if (GetClipCursor(&now) && EqualRect(&now, &*g_fence)) ClipCursor(nullptr);
@@ -737,6 +744,7 @@ void release_cursor() {
 }
 
 void sweep_parked_windows() {
+    std::lock_guard lock(g_parking);
     const auto st = query_virtual_display();
     if (!st.parked) {
         release_cursor();
@@ -768,6 +776,7 @@ void sweep_parked_windows() {
 }
 
 bool turn_on_virtual_display(std::string& err) {
+    std::lock_guard lock(g_parking);
     release_cursor();
     auto st = query_virtual_display();
     if (st.active) return true;
@@ -779,7 +788,14 @@ bool turn_on_virtual_display(std::string& err) {
             const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
             const HMONITOR tablet = monitor_of(st.device);
             for (const HWND h : g_moved) {
-                if (IsWindow(h) && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == primary) move_window(h, primary, tablet);
+                if (!IsWindow(h)) continue;
+                // Una ventana minimizada figura en -32000: vale el lugar al que volvería
+                WINDOWPLACEMENT wp{};
+                wp.length = sizeof(wp);
+                const HMONITOR where = IsIconic(h) && GetWindowPlacement(h, &wp)
+                                           ? MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST)
+                                           : MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                if (where == primary) move_window(h, primary, tablet);
             }
             g_moved.clear();
             return true;

@@ -304,6 +304,10 @@ void watcher_loop(Shared& sh) {
             running = sh.server_running;
             auto_usb = sh.auto_usb;
             pair_uri = sh.pair_uri;
+            // Al desenchufarla también se olvida si tenía la app: puede haberla instalado mientras tanto.
+            std::erase_if(sh.app_installed, [&](const auto& known) {
+                return std::none_of(devs.begin(), devs.end(), [&](const AdbDevice& d) { return d.serial == known.first; });
+            });
             installed = sh.app_installed;
             // Forget devices that were unplugged so they are prepared again when they come back.
             for (auto it = sh.prepared.begin(); it != sh.prepared.end();) {
@@ -803,10 +807,14 @@ public:
             }
             if (!adb_path) return;
             Adb adb(*adb_path);
-            for (const auto& s : serials) adb.remove_reverse(s, kDefaultStreamPort);
+            for (const auto& s : serials) {
+                if (server_.running()) return; // ya se volvió a iniciar: ese túnel es el nuevo
+                adb.remove_reverse(s, kDefaultStreamPort);
+            }
         });
         if (waits_off()) {
-            post_task("Apagando el monitor virtual", [] {
+            post_task("Apagando el monitor virtual", [this] {
+                if (server_.running()) return;
                 std::string err;
                 if (!turn_off_virtual_display(err)) std::cout << "[gui] " << err << "\n";
             });
@@ -2290,7 +2298,12 @@ private:
                 {
                     std::lock_guard lock(sh_.mtx);
                     sh_.firewall_ok = fw_ok;
+                    if (code == 0) { // la tablet pudo haber sido rechazada por no haber monitor: se la abre otra vez
+                        sh_.prepared.clear();
+                        sh_.watch_now = true;
+                    }
                 }
+                sh_.cv.notify_all();
                 if (code == -1) sh_.set_notice("Configuración cancelada.", true);
                 else if (code == 0) sh_.set_notice("Windows configurado.", false);
                 else sh_.set_notice("La configuración terminó con errores (ver el registro).", true);
@@ -2899,6 +2912,10 @@ int run_gui() {
         ImGui::Render();
         const ImVec4 bg = panel.palette().canvas;
         const float clear[4] = {bg.x, bg.y, bg.z, 1.0f};
+        if (!g_gfx.rtv) { // la placa se reinició: sin destino no hay dónde dibujar
+            Sleep(100);
+            continue;
+        }
         g_gfx.ctx->OMSetRenderTargets(1, &g_gfx.rtv, nullptr);
         g_gfx.ctx->ClearRenderTargetView(g_gfx.rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
