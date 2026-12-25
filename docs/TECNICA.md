@@ -63,7 +63,11 @@ flowchart LR
 |---|---|
 | `host/src/main.cpp` | Entrada. Sin argumentos abre la ventana; con argumentos corre en consola |
 | `host/src/gui.cpp` | Ventana Dear ImGui sobre D3D11, ajustes, detección de tablets USB, visita guiada, tareas del usuario |
-| `host/src/host_server.cpp` | Servidor, ciclo de vida de la sesión, envío y bitrate adaptativo |
+| `host/src/host_server.cpp` | Servidor: conexiones, emparejamiento, monitor virtual en reposo |
+| `host/src/client_session.cpp` | Una tablet conectada: captura, codificación, envío y control |
+| `host/src/send_queue.hpp` | Cola de envío, buffers reutilizados y ritmo por Wi-Fi |
+| `host/src/pipeline.cpp` | Captura, conversión y codificador; también `--bench` |
+| `host/src/touch_input.cpp` | Toques convertidos en movimientos y clics del mouse |
 | `host/src/frame_scheduler.hpp` | Ritmo de cuadros y refresco en reposo, sin efectos secundarios |
 | `host/src/protocol.hpp` | Paquetes, encabezados y `fit_stream_size()` |
 | `host/src/secure.cpp` | Handshake, cifrado, código de emparejamiento y clave en disco |
@@ -131,7 +135,7 @@ No hay base de datos ni servidor propio.
 | `%LOCALAPPDATA%\SideGlass\pairing.key` | Clave de 32 bytes, cifrada con DPAPI para el usuario de Windows | `save_key()` en `secure.cpp` |
 | `%LOCALAPPDATA%\SideGlass\sideglass.log` | Registro de la sesión; el anterior queda en `sideglass.anterior.log` | `log_sink.cpp` |
 | `%LOCALAPPDATA%\SideGlass\consola.log` | Lo mismo, para los comandos de consola (`--bench`, `--list-displays`) | `log_sink.cpp` |
-| `%LOCALAPPDATA%\SideGlass\stats.log` | Una línea por segundo de la última transmisión; la anterior queda en `stats.anterior.log` | `host_server.cpp` |
+| `%LOCALAPPDATA%\SideGlass\stats.log` | Una línea por segundo de la última transmisión; la anterior queda en `stats.anterior.log` | `client_session.cpp` |
 | `%LOCALAPPDATA%\SideGlass\setup.log` | Pasos de la configuración con administrador | `system_setup.cpp` |
 | `SideGlass.apk` (junto al exe) | App Android suelta; se borra sola tras instalarla y se descarga de nuevo si falta | `package.ps1` / `download_apk()` en `updater.cpp` |
 | `%LOCALAPPDATA%\SideGlass\platform-tools\adb.exe` | `adb` descargado desde la visita guiada si faltaba en el equipo | `download_adb()` en `updater.cpp` |
@@ -362,8 +366,7 @@ Son 28 tests de JVM en `android/app/src/test`: 9 de seguridad, 4 de interoperabi
 
 ### Qué no cubren
 
-- Captura, codificadores, conversión de color y `host_server.cpp` completo.
-- `RateController` y `UdpPacer`: están dentro de `host_server.cpp` y no tienen tests.
+- Captura, codificadores y conversión de color: se prueban en vivo con `sideglass_tests --client`.
 - La interfaz de los dos lados, los gestos y MediaCodec.
 - La instalación real del driver y del firewall.
 
@@ -397,6 +400,7 @@ ctest --test-dir host/build -C Release
 |---|---|
 | Ver las pantallas detectadas | `SideGlass.exe --list-displays` |
 | Correr sin ventana | `SideGlass.exe --serve` |
+| Hacer de tablet contra un `--serve` abierto | `sideglass_tests.exe --client <ip> <puerto> <clave> <segundos> [udp]` |
 | Guardar el video codificado | `SideGlass.exe --bench 5 --dump salida.h264` |
 | Ver fps, codificación y envío | `stats.log` |
 | Ver decodificación en la tablet | `adb -s <serie> logcat -s TwinScreen` |
@@ -414,7 +418,6 @@ ctest --test-dir host/build -C Release
 **Deuda**
 
 - `gui.cpp` ronda las 2900 líneas y mezcla ajustes, hilos y dibujo.
-- La lógica de red de `host_server.cpp` no se puede probar por separado.
 - Quedan nombres viejos (`twinscreen`, `H264Decoder`, `AmfH264Encoder`) que ya no describen lo que hacen.
 
 ## 14. Mapa del repo
@@ -437,11 +440,11 @@ Por dónde empezar según lo que quieras tocar:
 
 | Quiero cambiar | Archivos |
 |---|---|
-| Latencia, fps o bitrate | `host/src/host_server.cpp`, `host/src/frame_scheduler.hpp`, `host/src/amf_encoder.cpp`, `host/src/nvenc_encoder.cpp` |
+| Latencia, fps o bitrate | `host/src/client_session.cpp`, `host/src/frame_scheduler.hpp`, `host/src/amf_encoder.cpp`, `host/src/nvenc_encoder.cpp` |
 | Color o escalado | `host/src/d3d11_converter.cpp`, `host/src/amf_encoder.cpp` |
-| Pérdidas en Wi-Fi | `UdpFrameReassembler.kt`, `NetworkDelayEstimator.kt`, `RateController` en `host/src/host_server.cpp` |
+| Pérdidas en Wi-Fi | `UdpFrameReassembler.kt`, `NetworkDelayEstimator.kt`, `RateController` en `host/src/udp_stream.hpp` |
 | Compatibilidad con otra tablet | `H264Decoder.kt`, `fit_stream_size()` en `host/src/protocol.hpp` |
-| Gestos | `DisplayScreen.kt`, `inject_touch_event()` en `host/src/host_server.cpp` |
+| Gestos | `DisplayScreen.kt`, `host/src/touch_input.cpp` |
 | Emparejamiento | `host/src/secure.cpp`, `Secure.kt`, `PairingStore.kt`, `PairingProvider.kt` |
 | Instalación del driver | `host/src/system_setup.cpp`, `host/src/logic.hpp` |
 | Actualizaciones y APK | `host/src/updater.cpp`, `host/src/update_check.cpp` |

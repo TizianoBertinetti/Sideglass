@@ -37,6 +37,9 @@ add_executable(SideGlass WIN32
     src/gui.cpp
     src/preview_capture.cpp
     src/host_server.cpp
+    src/client_session.cpp
+    src/pipeline.cpp
+    src/touch_input.cpp
     src/secure.cpp
     src/update_check.cpp
     src/updater.cpp

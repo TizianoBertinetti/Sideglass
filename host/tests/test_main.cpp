@@ -10,7 +10,9 @@
 #include "protocol.hpp"
 #include "qr.hpp"
 #include "secure.hpp"
+#include "send_queue.hpp"
 #include "system_setup.hpp"
+#include "touch_input.hpp"
 #include "tour.hpp"
 #include "udp_stream.hpp"
 
@@ -203,7 +205,7 @@ SocketPair loopback_pair() {
 }
 
 // Hace de app: responde el reto con `key`. Devuelve true si la PC probó tener la misma clave.
-bool fake_app(SOCKET sock, const Key& key, uint16_t version) {
+bool fake_app(SOCKET sock, const Key& key, uint16_t version, SessionKeys* keys = nullptr) {
     std::array<uint8_t, kHostHelloSize> hello{};
     if (!recv_all(sock, hello)) return false;
     std::array<uint8_t, kClientReplySize> reply{'S', 'G', 'L', '2'};
@@ -213,6 +215,13 @@ bool fake_app(SOCKET sock, const Key& key, uint16_t version) {
     const auto mac = client_mac(key, hello, prefix);
     std::copy(mac.begin(), mac.end(), reply.begin() + prefix.size());
     if (!send_all(sock, reply)) return false;
+    if (keys) {
+        const auto nonce_pc = std::span<const uint8_t>(hello).last(kNonceSize);
+        const auto nonce_client = prefix.last(kNonceSize);
+        *keys = {.tcp_h2c = session_key(key, "tcp-h2c", nonce_pc, nonce_client),
+                 .tcp_c2h = session_key(key, "tcp-c2h", nonce_pc, nonce_client),
+                 .udp_h2c = session_key(key, "udp-h2c", nonce_pc, nonce_client)};
+    }
     Mac proof{};
     return recv_all(sock, proof) && constant_time_equal(proof, host_mac(key, hello, prefix));
 }
@@ -770,6 +779,165 @@ void test_display_side() {
     CHECK(side_of(0, 0, 1280, 1024, -320, 1024, 1920, 1200) == DisplayPosition::Bottom);
 }
 
+void test_send_queue() {
+    SendQueue queue;
+    queue.push({.is_video = true});
+    queue.push({}); // un ping no cuenta como video pendiente
+    CHECK(queue.pending_video() == 1);
+    OutgoingPacket pkt;
+    CHECK(queue.pop(pkt) && pkt.is_video);
+    CHECK(queue.pending_video() == 1); // sigue pendiente hasta que termina de salir
+    CHECK(queue.video_done() == 1 && queue.pending_video() == 0);
+    CHECK(queue.pop(pkt) && !pkt.is_video);
+
+    // fail() despierta a quien esperaba, y lo que llega después se descarta
+    bool popped = true;
+    std::thread waiting([&] { OutgoingPacket p; popped = queue.pop(p); });
+    queue.fail();
+    waiting.join();
+    CHECK(!popped && queue.failed());
+    queue.push({.is_video = true});
+    CHECK(queue.pending_video() == 0 && !queue.pop(pkt));
+}
+
+void test_send_stats() {
+    SendStats stats;
+    stats.on_sent(1000, 4.0);
+    stats.on_sent(3000, 8.0);
+    const auto w = stats.take();
+    CHECK(w.frames == 2 && w.bytes == 4000 && w.latency_ms() == 6.0 && w.max_latency_ms == 8.0);
+    CHECK(w.fps(0.5) == 4.0 && std::abs(w.mbps(1.0) - 0.032) < 1e-9);
+    CHECK(stats.take().frames == 0 && stats.take().latency_ms() == 0.0); // la ventana empieza de nuevo
+    CHECK(stats.total().frames == 2);
+}
+
+void test_buffer_pool() {
+    BufferPool pool;
+    auto buf = pool.acquire();
+    buf.assign(100, 1);
+    const auto* data = buf.data();
+    pool.release(std::move(buf));
+    const auto again = pool.acquire();
+    CHECK(again.data() == data && again.empty());
+}
+
+void test_udp_pacer() {
+    using namespace std::chrono;
+    UdpPacer pacer;
+    pacer.set_rate_bps(8e6); // 1 byte por microsegundo
+    const auto start = steady_clock::now();
+    for (int i = 0; i < 21; ++i) pacer.wait_and_account(1000);
+    // El primero sale ya; los otros 20 esperan 1 ms cada uno. Nunca antes de tiempo.
+    CHECK(steady_clock::now() - start >= milliseconds(19));
+}
+
+void test_key_frame_due() {
+    using std::chrono::milliseconds;
+    CHECK(key_frame_due(true, false, true, milliseconds(200)) && !key_frame_due(true, false, true, milliseconds(199)));
+    CHECK(key_frame_due(true, true, true, milliseconds(400)) && !key_frame_due(true, true, true, milliseconds(399)));
+    CHECK(!key_frame_due(false, false, false, milliseconds(5000))); // por cable nada se pierde
+    CHECK(key_frame_due(false, true, false, milliseconds(1000)));   // la tablet todavía no mostró nada
+    CHECK(!key_frame_due(false, true, true, milliseconds(5000)));
+}
+
+void test_touch_position() {
+    // Monitor de 1920x1080 y la tablet a su izquierda: el escritorio empieza en -1920
+    DisplayInfo tablet;
+    tablet.left = -1920;
+    tablet.top = 0;
+    tablet.width = 1920;
+    tablet.height = 1080;
+    const VirtualDesktop desk{-1920, 0, 3840, 1080};
+    CHECK((to_virtual_desktop(tablet, {.x_norm = 0, .y_norm = 0}, desk) == std::pair{0L, 0L}));
+    const auto [x, y] = to_virtual_desktop(tablet, {.x_norm = 65535, .y_norm = 65535}, desk);
+    CHECK(y == 65535);
+    CHECK(std::lround(x * 3839 / 65535.0) == 1919); // último píxel de la tablet, no el primero del monitor
+    tablet.left = 0;
+    CHECK(to_virtual_desktop(tablet, {.x_norm = 65535, .y_norm = 0}, desk).first == 65535);
+}
+
+// Se conecta a un SideGlass abierto como si fuera la tablet y cuenta lo que llega (diagnóstico, sin GUI):
+//   sideglass_tests --client <ip> <puerto> <archivo de clave> <segundos> [udp]
+// Sale con 0 si llegó video y la sesión siguió viva hasta el final.
+int client_session(const std::string& ip, uint16_t port, const std::string& key_file, int seconds, bool udp) {
+    std::string err;
+    const auto key = load_or_create_key(key_file, err);
+    if (!key) return 1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, ip.c_str(), &addr.sin_addr);
+    UniqueSocket tcp(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (connect(tcp.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return 2;
+    SessionKeys keys;
+    if (!fake_app(tcp.get(), *key, kProtocolVersion, &keys)) return 3;
+    SecureChannel channel;
+    channel.init(keys.tcp_c2h, keys.tcp_h2c);
+
+    UniqueSocket video(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    int len = sizeof(local);
+    bind(video.get(), reinterpret_cast<sockaddr*>(&local), len);
+    getsockname(video.get(), reinterpret_cast<sockaddr*>(&local), &len);
+    const int buffer = 4 * 1024 * 1024;
+    setsockopt(video.get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buffer), sizeof(buffer));
+
+    std::array<uint8_t, 4> hello{};
+    write_be16(hello.data(), udp ? ntohs(local.sin_port) : 0);
+    const auto send = [&](PacketType type, std::span<const uint8_t> payload) {
+        return channel.send(tcp.get(), encode_header(type, static_cast<uint32_t>(payload.size())), payload);
+    };
+    if (!send(PacketType::ClientHello, hello)) return 4;
+
+    using clock = std::chrono::steady_clock;
+    const auto end = clock::now() + std::chrono::seconds(seconds);
+    auto next_report = clock::now() + 250ms;
+    int configs = 0, frames = 0, pings = 0, datagrams = 0;
+    uint64_t bytes = 0, window = 0;
+    bool open = true;
+    std::vector<uint8_t> record;
+    std::array<char, 2048> dgram{};
+    while (open && clock::now() < end) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(tcp.get(), &fds);
+        FD_SET(video.get(), &fds);
+        timeval tv{0, 50'000};
+        select(0, &fds, nullptr, nullptr, &tv);
+        if (FD_ISSET(tcp.get(), &fds)) {
+            PacketView packet;
+            open = channel.recv(tcp.get(), record, 16 * 1024 * 1024) && parse_packet(record, packet);
+            if (!open) break;
+            if (packet.type == PacketType::Config) ++configs;
+            if (packet.type == PacketType::Ping) ++pings;
+            if (packet.type == PacketType::VideoFrame) {
+                ++frames;
+                bytes += packet.payload.size();
+            }
+        }
+        if (FD_ISSET(video.get(), &fds)) {
+            const int n = recv(video.get(), dgram.data(), static_cast<int>(dgram.size()), 0);
+            if (n > 0) {
+                ++datagrams;
+                bytes += static_cast<uint64_t>(n);
+                window += static_cast<uint64_t>(n);
+            }
+        }
+        if (udp && clock::now() >= next_report) { // como la app: sin demora y mostrando cuadros
+            std::array<uint8_t, 10> fb{};
+            write_be32(fb.data() + 4, static_cast<uint32_t>(std::exchange(window, 0) * 8 / 250));
+            write_be16(fb.data() + 8, 10);
+            open = send(PacketType::Feedback, fb);
+            next_report += 250ms;
+        }
+    }
+    std::cout << std::format("{} config={} cuadros={} datagramas={} pings={} {:.1f} Mbps {}\n",
+                             udp ? "UDP" : "TCP", configs, frames, datagrams, pings,
+                             static_cast<double>(bytes) * 8 / 1e6 / seconds, open ? "viva" : "CORTADA");
+    return open && configs == 1 && (udp ? datagrams : frames) > 0 ? 0 : 5;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -777,6 +945,9 @@ int main(int argc, char* argv[]) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     if (mode == "--interop") return interop_server();
     if (mode == "--bench") return bench();
+    if (mode == "--client" && argc >= 6) {
+        return client_session(argv[2], static_cast<uint16_t>(std::stoi(argv[3])), argv[4], std::stoi(argv[5]), argc > 6);
+    }
     if (mode == "--write-vectors") {
         std::ofstream f(SIDEGLASS_VECTORS, std::ios::binary | std::ios::trunc);
         f << "# Vectores del protocolo SGL2, compartidos por los tests de C++ y de Kotlin.\n"
@@ -806,6 +977,12 @@ int main(int argc, char* argv[]) {
     test_update_files();
     test_tour();
     test_display_side();
+    test_send_queue();
+    test_send_stats();
+    test_buffer_pool();
+    test_udp_pacer();
+    test_key_frame_due();
+    test_touch_position();
     if (g_failures == 0) std::cout << "OK\n";
     return g_failures == 0 ? 0 : 1;
 }

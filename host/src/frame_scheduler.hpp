@@ -73,4 +73,12 @@ private:
     bool dirty_ = true;
 };
 
+// Cuándo mandar un cuadro completo (IDR). Pesa mucho más que uno común: por Wi-Fi se piden más
+// espaciados, y se repiten cada segundo hasta que la tablet avisa que ya está mostrando imagen.
+inline bool key_frame_due(bool requested, bool udp, bool client_rendering, std::chrono::steady_clock::duration since_last) {
+    using std::chrono::milliseconds;
+    if (requested && since_last >= milliseconds(udp ? 400 : 200)) return true;
+    return udp && !client_rendering && since_last >= milliseconds(1000);
+}
+
 } // namespace twinscreen
