@@ -12,6 +12,7 @@
 #include "secure.hpp"
 #include "system_setup.hpp"
 #include "tour.hpp"
+#include "udp_stream.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -93,6 +94,18 @@ std::map<std::string, std::string> compute_vectors() {
     const size_t n1 = sealer.seal(text("cuadro"), d1.data());
     v["datagram0"] = hex(std::span<const uint8_t>(d0.data(), n0));
     v["datagram1"] = hex(std::span<const uint8_t>(d1.data(), n1));
+
+    // Un cuadro partido en datagramas UDP: dos fragmentos y la paridad.
+    v["udp_max_payload"] = std::to_string(kUdpMaxPayload);
+    v["udp_fec_group"] = std::to_string(kFecGroupSize);
+    std::vector<uint8_t> frame(kUdpMaxPayload + 40);
+    for (size_t i = 0; i < frame.size(); ++i) frame[i] = static_cast<uint8_t>(i * 7 + 13);
+    std::vector<uint8_t> dgram(kUdpHeaderSize + kUdpMaxPayload);
+    int index = 0;
+    split_frame(frame, kFrameFlagKeyFrame, 77, dgram, [](size_t, bool) {}, [] { return 0x01020304u; }, [&](size_t len) {
+        v[std::format("udp_frame{}", index++)] = hex(std::span<const uint8_t>(dgram.data(), len));
+        return true;
+    });
 
     v["pairing_code"] = pairing_code(key);
     const std::string uri = pairing_uri(key, "PC-de-prueba");
@@ -406,6 +419,90 @@ void test_recommended_mode() {
     CHECK(recommended_mode({{3840, 2160}}, tablet, 0, 0) == -1);
 }
 
+void test_fit_stream_size() {
+    CHECK(fit_stream_size(0, 0, {}).width == 64);
+    ClientHello hello;
+    auto fit = fit_stream_size(1920, 1200, hello);
+    CHECK(fit.width == 1920 && fit.height == 1200);
+    hello.max_width = 1920;
+    hello.max_height = 1920; // acá deciden los macrobloques, no el ancho ni el alto
+    hello.max_blocks_per_frame = 8160;
+    fit = fit_stream_size(1920, 1200, hello);
+    CHECK(fit.width % 8 == 0 && fit.height % 2 == 0 && fit.width < 1920);
+    CHECK((fit.width + 63) / 64 * 4 * ((fit.height + 15) / 16) <= 8160); // AMF redondea el ancho a 64
+    CHECK(fit.width == 1792 && fit.height >= 1118); // sin achicar de más
+    CHECK(std::abs(fit.width * 1200.0 / (fit.height * 1920.0) - 1) < 0.01);
+}
+
+void test_client_messages() {
+    const std::array<uint8_t, 16> hello = {0x15, 0xB3, 0, 5, 0x07, 0x80, 0x04, 0x40, 0, 0, 0x1F, 0xE0, 0, 246, 0, 153};
+    const auto full = decode_client_hello(hello);
+    CHECK(full.udp_port == 5555 && full.flags == 5 && full.max_width == 1920 && full.max_height == 1088);
+    CHECK(full.max_blocks_per_frame == 8160 && full.screen_w_mm == 246 && full.screen_h_mm == 153);
+    const auto older = decode_client_hello(std::span(hello).first(12)); // apps anteriores
+    CHECK(older.udp_port == 5555 && older.max_blocks_per_frame == 8160 && older.screen_w_mm == 0);
+    const auto oldest = decode_client_hello(std::span(hello).first(4));
+    CHECK(oldest.udp_port == 5555 && oldest.flags == 5 && oldest.max_width == 0);
+    CHECK(decode_client_hello(std::span(hello).first(3)).udp_port == 0);
+
+    const std::array<uint8_t, 10> feedback = {0, 40, 0, 2, 0, 0, 0x4E, 0x20, 0, 15};
+    const auto fb = decode_feedback(feedback);
+    CHECK(fb.queue_delay_ms == 40 && fb.lost_frames == 2 && fb.recv_kbps == 20000 && fb.rendered_frames == 15);
+    CHECK(decode_feedback(std::span(feedback).first(9)).queue_delay_ms == 0);
+
+    const std::array<uint8_t, 8> touch = {4, 0, 0x12, 0x34, 0x80, 0x78, 0, 0};
+    const auto ev = decode_touch(touch);
+    CHECK(ev.action == 4 && ev.x_norm == 0x1234 && ev.y_norm == 0x8078);
+    CHECK(decode_touch(std::span(touch).first(7)).action == 0);
+}
+
+void test_split_frame() {
+    std::vector<uint8_t> frame(7 * kUdpMaxPayload + 5, 1), dgram(kUdpHeaderSize + kUdpMaxPayload);
+    std::vector<size_t> sizes;
+    size_t paced = 0, pending = 0;
+    CHECK(split_frame(frame, 0, 1, dgram, [&](size_t len, bool flush) { pending += len; if (flush) paced += std::exchange(pending, 0); },
+                      [] { return 0u; }, [&](size_t len) { sizes.push_back(len); return true; }));
+    CHECK(sizes.size() == 10); // 8 fragmentos y 2 de paridad
+    CHECK(sizes[6] == kUdpHeaderSize + kUdpMaxPayload && sizes[8] == kUdpHeaderSize + 5);
+    size_t total = 0;
+    for (const size_t s : sizes) total += s;
+    CHECK(paced == total && pending == 0);
+    int sent = 0;
+    CHECK(!split_frame(frame, 0, 1, dgram, [](size_t, bool) {}, [] { return 0u; }, [&](size_t) { return ++sent < 3; }));
+    CHECK(sent == 3);
+}
+
+void test_rate_controller() {
+    const auto t0 = RateController::Clock::now();
+    const auto report = [](uint16_t delay, uint16_t lost, uint32_t kbps = 50'000) { return Feedback{delay, lost, kbps, 10}; };
+    {
+        RateController rate(20'000'000, 30'000'000);
+        CHECK(rate.on_feedback(report(100, 0), t0) == 13'000'000u);
+        CHECK(!rate.on_feedback(report(100, 0), t0 + 200ms)); // todavía se ve la cola de antes
+        CHECK(rate.on_feedback(report(20, 1), t0 + 301ms) == 11'050'000u);
+        CHECK(!rate.on_feedback(report(20, 0), t0 + 5s)); // ni bien ni mal: se queda
+        CHECK(!rate.on_feedback(report(0, 0, 1000), t0 + 5s)); // con poco movimiento no se sabe si entra más
+        CHECK(rate.on_feedback(report(0, 0), t0 + 5s) == 11'050'000u + 11'050'000u / 12);
+        CHECK(!rate.on_feedback(report(0, 0), t0 + 5700ms));
+        CHECK(rate.queue_delay() == 0);
+    }
+    {
+        RateController rate(2'000'000, 30'000'000);
+        for (int i = 0; i < 10; ++i) rate.on_feedback(report(200, 5), t0 + i * 400ms);
+        CHECK(rate.bitrate() == 1'500'000);
+        for (int i = 0; i < 100; ++i) rate.on_feedback(report(0, 0), t0 + 10s + i * 800ms);
+        CHECK(rate.bitrate() == 30'000'000);
+    }
+    {
+        RateController rate(10'000'000, 30'000'000);
+        CHECK(!rate.on_tick(t0)); // antes del primer informe no se corta
+        rate.arm(t0);
+        CHECK(!rate.on_tick(t0 + 1199ms));
+        CHECK(rate.on_tick(t0 + 1200ms) == 7'000'000u);
+        CHECK(!rate.on_tick(t0 + 1500ms));
+    }
+}
+
 void test_data_dir_migration() {
     namespace fs = std::filesystem;
     const auto root = fs::temp_directory_path() / std::format("sg-migrate-{}", GetCurrentProcessId());
@@ -700,6 +797,10 @@ int main(int argc, char* argv[]) {
     test_network_warning();
     test_vdd_device_id();
     test_recommended_mode();
+    test_fit_stream_size();
+    test_client_messages();
+    test_split_frame();
+    test_rate_controller();
     test_data_dir_migration();
     test_frame_pacing();
     test_update_files();

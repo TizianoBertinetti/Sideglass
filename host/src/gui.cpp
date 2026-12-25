@@ -228,6 +228,7 @@ struct Shared {
     bool auto_usb = true;
     std::string pair_uri;                // handed to USB tablets through adb
     bool public_network = false;
+    std::vector<std::string> ips;        // direcciones de esta PC en la red
     std::string update_version;          // newer release on GitHub ("" = none known)
 
     VirtualDisplayStatus vdd;
@@ -283,7 +284,9 @@ void watcher_loop(Shared& sh) {
         }
         if (tick % 10 == 0) {
             const bool is_public = public_network_warning();
+            auto ips = local_ipv4_addresses();
             std::lock_guard lock(sh.mtx);
+            sh.ips = std::move(ips);
             sh.public_network = is_public;
         }
         auto vdd = query_virtual_display();
@@ -322,9 +325,11 @@ void watcher_loop(Shared& sh) {
         for (const auto& d : devs) {
             if (!d.usb || d.state != "device") continue;
             if (!installed.contains(d.serial)) {
-                installed[d.serial] = adb->app_installed(d.serial);
+                const auto found = adb->app_installed(d.serial);
+                if (!found) continue; // se vuelve a preguntar en la próxima vuelta
+                installed[d.serial] = *found;
                 std::lock_guard lock(sh.mtx);
-                sh.app_installed[d.serial] = installed[d.serial];
+                sh.app_installed[d.serial] = *found;
             }
             if (running && auto_usb && !prepared.contains(d.serial) && installed[d.serial]) {
                 std::string err;
@@ -767,7 +772,6 @@ public:
     bool restart_updated() const { return restart_updated_; }
     Panel(Shared& sh, HostServer& server, Settings& settings, Fonts fonts)
         : sh_(sh), server_(server), settings_(settings), fonts_(fonts), palette_(resolve_palette(settings.theme)) {
-        ips_ = local_ipv4_addresses();
         if (!settings_.tour_done) tour_ = TourStep::Ask;
     }
 
@@ -923,6 +927,7 @@ private:
         std::optional<std::filesystem::path> adb_path;
         std::optional<bool> firewall_ok;
         bool public_network = false;
+        std::vector<std::string> ips;
         std::string update_version;
         std::string busy;
         std::string notice;
@@ -955,6 +960,7 @@ private:
         s.adb_path = sh_.adb_path;
         s.firewall_ok = sh_.firewall_ok;
         s.public_network = sh_.public_network;
+        s.ips = sh_.ips;
         s.update_version = sh_.update_version;
         s.busy = sh_.busy;
         s.notice = sh_.notice;
@@ -1975,6 +1981,10 @@ private:
             ImGui::EndDisabled();
         } else if (!vdd.modes.empty()) {
             sub_label("RESOLUCIÓN DE LA TABLET");
+            if (vdd.current != mode_seen_) {
+                mode_seen_ = vdd.current;
+                mode_sel_ = -1;
+            }
             if (mode_sel_ < 0 || mode_sel_ >= static_cast<int>(vdd.modes.size())) {
                 mode_sel_ = 0;
                 for (int i = 0; i < static_cast<int>(vdd.modes.size()); ++i) {
@@ -2111,7 +2121,7 @@ private:
         ImGui::Dummy(ImVec2(0, dp(6)));
         sub_label("WI-FI");
         std::string ips;
-        for (const auto& ip : ips_) ips += (ips.empty() ? "" : "   ") + ip;
+        for (const auto& ip : s.ips) ips += (ips.empty() ? "" : "   ") + ip;
         status_line(st.state != LiveStats::State::Stopped ? palette_.ok : palette_.muted,
                     ips.empty() ? std::string("Sin IP local") : ips);
         dim_text("La app encuentra esta PC sola en la misma red. Puertos: 55101 TCP y 55100 UDP.");
@@ -2119,9 +2129,9 @@ private:
             status_line(palette_.warn, "Windows marca esta red como pública: el firewall bloquea la conexión por "
                                        "Wi-Fi. Si es tu red, cambiala a privada en Configuración > Red e Internet.");
         }
-        if (!ips_.empty() && ImGui::Button("Copiar IP")) {
-            ImGui::SetClipboardText(ips_.front().c_str());
-            sh_.set_notice("IP copiada: " + ips_.front(), false);
+        if (!s.ips.empty() && ImGui::Button("Copiar IP")) {
+            ImGui::SetClipboardText(s.ips.front().c_str());
+            sh_.set_notice("IP copiada: " + s.ips.front(), false);
         }
         draw_pairing();
         ImGui::Dummy(ImVec2(0, dp(6)));
@@ -2256,7 +2266,8 @@ private:
             changed = true;
         }
         row("Bitrate máximo");
-        changed |= ImGui::SliderInt("##br", &settings_.bitrate_mbps, 4, 50, "%d Mbps");
+        changed |= ImGui::SliderInt("##br", &settings_.bitrate_mbps, 4, 50, "%d Mbps",
+                                    ImGuiSliderFlags_AlwaysClamp);
         row("Codificador");
         changed |= ImGui::Combo("##enc", &settings_.encoder,
                                 "Automático (según tu placa)\0" "AMD AMF\0" "Media Foundation (Intel y otras)\0" "NVIDIA NVENC\0");
@@ -2716,7 +2727,6 @@ private:
     std::string tour_wifi_qr_;
     std::atomic<bool> tour_installed_{false};
     std::atomic<bool> tour_paired_{false};
-    std::vector<std::string> ips_;
     std::deque<std::string> log_;
     uint64_t log_seq_ = 0;
     std::array<float, kHist> fps_hist_{};
@@ -2724,6 +2734,7 @@ private:
     int hist_count_ = 0;
     uint64_t last_sample_ = 0;
     int mode_sel_ = -1;
+    DisplayMode mode_seen_; // la resolución actual cuando se eligió: si cambia, la lista la sigue
     bool show_pairing_ = false;
     bool confirm_new_key_ = false;
     bool confirm_uninstall_ = false;
@@ -2758,11 +2769,14 @@ int run_gui() {
         if (HWND other = FindWindowW(kWindowClass, nullptr)) {
             ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
+        } else {
+            MessageBoxW(nullptr, L"SideGlass todavía está terminando una tarea. Probá de nuevo en un momento.",
+                        L"SideGlass", MB_ICONINFORMATION);
         }
         return 0;
     }
 
-    LogSink::instance().install(false);
+    LogSink::instance().install(false, "sideglass.log");
     // Sin expandir: la ruta real lleva el nombre de usuario y el registro se comparte al pedir soporte.
     std::cout << "[gui] SideGlass " SIDEGLASS_VERSION " - datos en %LOCALAPPDATA%\\SideGlass\n";
 
@@ -2860,6 +2874,7 @@ int run_gui() {
     if (settings.autostart) panel.start_server();
 
     bool done = false;
+    bool device_lost = false;
     bool hidden = false;
     auto active_until = Clock::now() + std::chrono::seconds(1);
     Clock::time_point last_draw{};
@@ -2912,7 +2927,12 @@ int run_gui() {
         ImGui::Render();
         const ImVec4 bg = panel.palette().canvas;
         const float clear[4] = {bg.x, bg.y, bg.z, 1.0f};
-        if (!g_gfx.rtv) { // la placa se reinició: sin destino no hay dónde dibujar
+        if (FAILED(g_gfx.device->GetDeviceRemovedReason())) { // la placa se reinició: se abre de nuevo
+            std::cout << "[gui] La placa de video se reinició: vuelvo a abrir SideGlass.\n";
+            device_lost = true;
+            break;
+        }
+        if (!g_gfx.rtv) {
             Sleep(100);
             continue;
         }
@@ -2924,7 +2944,8 @@ int run_gui() {
 
     ShowWindow(hwnd, SW_HIDE);
     server.stop();
-    if (!panel.restart_updated() && panel.waits_off()) {
+    const bool reopen = panel.restart_updated() || device_lost;
+    if (!reopen && panel.waits_off()) {
         std::string off_err;
         turn_off_virtual_display(off_err);
     }
@@ -2946,7 +2967,7 @@ int run_gui() {
     DestroyWindow(hwnd);
     UnregisterClassW(kWindowClass, inst);
     if (single) CloseHandle(single);
-    if (panel.restart_updated()) { // ya sin el mutex de instancia única
+    if (reopen) { // ya sin el mutex de instancia única
         ShellExecuteW(nullptr, L"open", exe_path().wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     return 0;

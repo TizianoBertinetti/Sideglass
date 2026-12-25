@@ -13,9 +13,6 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 
 class SecureInteropTest {
@@ -114,26 +111,5 @@ class SecureInteropTest {
         serveOnce(hello + ByteArray(32)) { socket ->
             assertThrows(IOException::class.java) { Secure.clientHandshake(socket, { vector("key") }) }
         }
-    }
-
-    /** Referencia en la JVM de la PC, no en la tablet: un cuadro a 50 Mbps y 90 fps. */
-    @Test
-    fun `decrypt cost per frame`() {
-        val key = SecretKeySpec(vector("key"), "AES")
-        val frame = ByteArray(50_000_000 / 8 / 90)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        val times = mutableListOf<Long>()
-        val out = ByteArray(frame.size + 16)
-        repeat(1500) { i ->
-            val nonce = ByteArray(12).also { it[11] = i.toByte(); it[10] = (i shr 8).toByte() }
-            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, nonce))
-            val sealed = cipher.doFinal(frame)
-            val start = System.nanoTime()
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, nonce))
-            cipher.doFinal(sealed, 0, sealed.size, out, 0)
-            if (i >= 500) times += System.nanoTime() - start
-        }
-        times.sort()
-        println("JVM: descifrado de ${frame.size} bytes: mediana ${times[times.size / 2] / 1e6} ms")
     }
 }

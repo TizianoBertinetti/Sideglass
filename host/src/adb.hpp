@@ -36,7 +36,7 @@ public:
     void remove_reverse(const std::string& serial, uint16_t port);
     // Opens the TwinScreen app already pointed at the USB tunnel.
     bool launch_app(const std::string& serial, uint16_t port, std::string& err);
-    bool app_installed(const std::string& serial);
+    std::optional<bool> app_installed(const std::string& serial); // sin valor si adb no contestó
     // versionName of the installed app ("" = unknown).
     std::string app_version(const std::string& serial);
     // Hands the pairing link to the app through its provider (only adb's shell can write there).

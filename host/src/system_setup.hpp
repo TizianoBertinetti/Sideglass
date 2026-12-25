@@ -17,6 +17,7 @@ struct DisplayMode {
     uint16_t width = 0;
     uint16_t height = 0;
     uint16_t hz = 0;
+    bool operator==(const DisplayMode&) const = default;
 };
 
 enum class DisplayPosition { Right, Left, Top, Bottom };

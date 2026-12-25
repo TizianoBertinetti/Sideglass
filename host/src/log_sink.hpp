@@ -16,7 +16,8 @@ public:
 
     // Redirects std::cout and std::cerr into the sink. `echo` keeps writing to the original
     // streams too (CLI mode with a console).
-    void install(bool echo);
+    // Cada modo escribe su archivo: la consola no puede pisar el registro de la ventana abierta.
+    void install(bool echo, const char* file_name);
 
     void add(std::string line);
     // Lines added after `seq` (sequence numbers start at 1). Returns the newest sequence number.

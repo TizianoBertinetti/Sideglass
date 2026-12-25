@@ -37,4 +37,16 @@ class NetworkDelayEstimatorTest {
         }
         assertTrue(est.takeQueueDelayMs() <= 1)
     }
+
+    @Test
+    fun `a longer path becomes the new baseline after two buckets`() {
+        val est = NetworkDelayEstimator(bucketDurationUs = 10_000)
+        for (t in 0L until 10_000 step 1000) est.onPacket(t.toInt(), t + 5_000)
+        for (t in 10_000L until 20_000 step 1000) est.onPacket(t.toInt(), t + 45_000)
+        assertTrue(est.takeQueueDelayMs() >= 15) // todavía compara con el camino anterior
+        for (t in 20_000L until 60_000 step 1000) est.onPacket(t.toInt(), t + 45_000)
+        est.takeQueueDelayMs()
+        for (t in 60_000L until 70_000 step 1000) est.onPacket(t.toInt(), t + 45_000)
+        assertEquals(0, est.takeQueueDelayMs())
+    }
 }

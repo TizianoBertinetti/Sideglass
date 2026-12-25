@@ -288,6 +288,12 @@ bool DxgiCapture::create_duplication(std::string& error_out) {
     duplication_.Reset();
     DXGI_OUTPUT_DESC desc{};
     if (output1_ && SUCCEEDED(output1_->GetDesc(&desc))) {
+        // Windows entrega la imagen sin girar: copiarla así mandaría un cuadro negro o de costado.
+        if (desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+            needs_reinit_ = true;
+            error_out = kRotatedMonitor;
+            return false;
+        }
         origin_x_ = desc.DesktopCoordinates.left;
         origin_y_ = desc.DesktopCoordinates.top;
         const uint16_t new_w = static_cast<uint16_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
@@ -307,30 +313,16 @@ bool DxgiCapture::create_duplication(std::string& error_out) {
 }
 
 int DxgiCapture::pick_back_slot() const noexcept {
-    const int front = front_idx_.load(std::memory_order_acquire);
-    const int locked = locked_slot_.load(std::memory_order_acquire);
-    for (int step = 1; step <= kFrameSlots; ++step) {
-        const int cand = (front + step) % kFrameSlots;
-        if (cand != front && cand != locked) {
-            return cand;
-        }
-    }
-    return (front + 1) % kFrameSlots;
+    return (front_idx_ + 1) % kFrameSlots;
 }
 
-int DxgiCapture::acquire_read_slot(ID3D11Texture2D*& out_tex) noexcept {
-    for (;;) {
-        const int idx = front_idx_.load(std::memory_order_acquire);
-        locked_slot_.store(idx, std::memory_order_seq_cst);
-        if (front_idx_.load(std::memory_order_seq_cst) == idx) {
-            out_tex = frame_tex_[idx].Get();
-            return idx;
-        }
-    }
-}
-
-void DxgiCapture::release_read_slot() noexcept {
-    locked_slot_.store(-1, std::memory_order_release);
+// El escritorio sin cursor, cuando el último cuadro se copió directo al que se transmite.
+void DxgiCapture::sync_raw() {
+    if (!raw_dirty_) return;
+    if (multithread_) multithread_->Enter();
+    context_->CopyResource(raw_desktop_tex_.Get(), frame_texture());
+    if (multithread_) multithread_->Leave();
+    raw_dirty_ = false;
 }
 
 void DxgiCapture::upload_cursor_texture(HCURSOR cursor) {
@@ -497,7 +489,7 @@ void DxgiCapture::composite_cursor() {
 
     if (!cursor_visible_ || !cursor_srv_ || cursor_w_ <= 0 || cursor_h_ <= 0) {
         context_->Flush();
-        front_idx_.store(back_idx, std::memory_order_release);
+        front_idx_ = back_idx;
         return;
     }
 
@@ -544,7 +536,7 @@ void DxgiCapture::composite_cursor() {
     context_->OMSetRenderTargets(1, &null_rtv, nullptr);
     context_->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFF);
     context_->Flush();
-    front_idx_.store(back_idx, std::memory_order_release);
+    front_idx_ = back_idx;
 }
 
 bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
@@ -552,6 +544,9 @@ bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
     if (!duplication_) {
         std::string err;
         if (!create_duplication(err)) {
+            if (FAILED(device_->GetDeviceRemovedReason())) needs_reinit_ = true;
+            // PC bloqueada o aviso de administrador: no hay escritorio que capturar por un rato.
+            if (!needs_reinit_) Sleep(100);
             return false;
         }
     }
@@ -565,14 +560,7 @@ bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
             return false;
         }
         if (poll_cursor_changed()) {
-            if (raw_dirty_) {
-                if (multithread_) multithread_->Enter();
-                context_->CopyResource(
-                    raw_desktop_tex_.Get(),
-                    frame_tex_[front_idx_.load(std::memory_order_relaxed)].Get());
-                if (multithread_) multithread_->Leave();
-                raw_dirty_ = false;
-            }
+            sync_raw();
             composite_cursor();
             is_new_frame = true;
         }
@@ -591,14 +579,7 @@ bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
             return false;
         }
         if (has_valid_frame_ && poll_cursor_changed()) {
-            if (raw_dirty_) {
-                if (multithread_) multithread_->Enter();
-                context_->CopyResource(
-                    raw_desktop_tex_.Get(),
-                    frame_tex_[front_idx_.load(std::memory_order_relaxed)].Get());
-                if (multithread_) multithread_->Leave();
-                raw_dirty_ = false;
-            }
+            sync_raw();
             composite_cursor();
             is_new_frame = true;
         }
@@ -635,7 +616,7 @@ bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
                 context_->CopyResource(frame_tex_[back_idx].Get(), acquired_tex.Get());
                 context_->Flush();
                 if (multithread_) multithread_->Leave();
-                front_idx_.store(back_idx, std::memory_order_release);
+                front_idx_ = back_idx;
                 raw_dirty_ = true;
                 has_valid_frame_ = true;
                 duplication_->ReleaseFrame();
@@ -652,14 +633,7 @@ bool DxgiCapture::acquire_frame(uint32_t timeout_ms, bool& is_new_frame) {
 
     duplication_->ReleaseFrame();
     if (has_valid_frame_ && (desktop_updated || cursor_changed)) {
-        if (raw_dirty_) {
-            if (multithread_) multithread_->Enter();
-            context_->CopyResource(
-                raw_desktop_tex_.Get(),
-                frame_tex_[front_idx_.load(std::memory_order_relaxed)].Get());
-            if (multithread_) multithread_->Leave();
-            raw_dirty_ = false;
-        }
+        sync_raw();
         composite_cursor();
         is_new_frame = true;
     }

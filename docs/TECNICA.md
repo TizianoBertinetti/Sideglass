@@ -130,6 +130,7 @@ No hay base de datos ni servidor propio.
 | `%LOCALAPPDATA%\SideGlass\settings.ini` | Ajustes `clave=valor` (incluye `display_id` del monitor elegido y límites de la última tablet) | `save_settings()` en `gui.cpp` |
 | `%LOCALAPPDATA%\SideGlass\pairing.key` | Clave de 32 bytes, cifrada con DPAPI para el usuario de Windows | `save_key()` en `secure.cpp` |
 | `%LOCALAPPDATA%\SideGlass\sideglass.log` | Registro de la sesión; el anterior queda en `sideglass.anterior.log` | `log_sink.cpp` |
+| `%LOCALAPPDATA%\SideGlass\consola.log` | Lo mismo, para los comandos de consola (`--bench`, `--list-displays`) | `log_sink.cpp` |
 | `%LOCALAPPDATA%\SideGlass\stats.log` | Una línea por segundo de la última transmisión; la anterior queda en `stats.anterior.log` | `host_server.cpp` |
 | `%LOCALAPPDATA%\SideGlass\setup.log` | Pasos de la configuración con administrador | `system_setup.cpp` |
 | `SideGlass.apk` (junto al exe) | App Android suelta; se borra sola tras instalarla y se descarga de nuevo si falta | `package.ps1` / `download_apk()` en `updater.cpp` |

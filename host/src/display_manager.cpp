@@ -48,7 +48,7 @@ bool read_edid_size_mm(const std::wstring& interface_path, uint16_t& w_mm, uint1
         if (dev.DevInst != 0) {
             HKEY key = SetupDiOpenDevRegKey(set, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
             if (key != INVALID_HANDLE_VALUE) {
-                BYTE edid[256]{};
+                BYTE edid[2048]{};
                 DWORD size = sizeof(edid);
                 if (RegQueryValueExW(key, L"EDID", nullptr, nullptr, edid, &size) == ERROR_SUCCESS && size >= 128) {
                     // Detailed timing descriptor 1: image size in mm (12 bits each).

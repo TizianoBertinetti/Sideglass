@@ -347,7 +347,8 @@ bool save_key(const std::filesystem::path& file, const Key& key) {
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(out.pbData), out.cbData);
-        ok = static_cast<bool>(f);
+        f.close(); // recién acá se nota un disco lleno
+        ok = !f.fail();
     }
     LocalFree(out.pbData);
     std::error_code ec;

@@ -141,7 +141,7 @@ int run_cli(int argc, char* argv[]) {
     if (o.uninstall) {
         return twinscreen::perform_uninstall();
     }
-    twinscreen::LogSink::instance().install(true); // also keep twinscreen.log
+    twinscreen::LogSink::instance().install(true, "consola.log");
     if (o.list) {
         twinscreen::print_displays(twinscreen::enumerate_displays());
         return 0;

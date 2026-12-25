@@ -1,5 +1,7 @@
 package com.twinscreen.app.data.stream
 
+import com.twinscreen.app.data.security.vector
+import com.twinscreen.app.data.security.vectors
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -113,16 +115,44 @@ class UdpFrameReassemblerTest {
     }
 
     @Test
-    fun `corrupt or truncated datagrams are safely ignored`() {
+    fun `each invalid field is enough to reject a datagram`() {
+        // Un datagrama válido con un solo campo roto por caso: ningún otro control lo puede tapar.
+        val payload = byteArrayOf(1, 2, 3)
+        val good = makeDatagram(1, 5, 8, 100_000, payload)
+        val cases = mapOf(
+            "magic" to good.copyOf().also { it[0] = 0 },
+            "index" to makeDatagram(1, 8, 8, 100_000, payload),
+            "size" to makeDatagram(1, 5, 8, UdpFrameReassembler.MAX_FRAME_SIZE + 1, payload),
+            "offset" to makeDatagram(1, 5, 8, 5 * UdpFrameReassembler.UDP_MAX_PAYLOAD + 2, payload),
+            "parity group" to makeDatagram(
+                1, 2, 8, 100_000, ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD), UdpFrameReassembler.FLAG_FEC_PARITY,
+            ),
+            "length" to good.copyOf(UdpFrameReassembler.UDP_HEADER_SIZE),
+        )
+        for ((name, datagram) in cases) {
+            val reassembler = UdpFrameReassembler()
+            reassembler.onDatagram(datagram, datagram.size)
+            assertTrue(name, !reassembler.lastPacketAccepted && !reassembler.hasIncompleteFrame())
+        }
         val reassembler = UdpFrameReassembler()
-        assertTrue(reassembler.onDatagram(ByteArray(4), 4) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+        reassembler.onDatagram(good, good.size)
+        assertTrue(reassembler.lastPacketAccepted && reassembler.hasIncompleteFrame())
+    }
 
-        val badMagic = ByteArray(32)
-        badMagic[0] = 0x00
-        assertTrue(reassembler.onDatagram(badMagic, badMagic.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
-
-        val badFrag = makeDatagram(1, 5, 2, 100, byteArrayOf(1, 2, 3))
-        assertTrue(reassembler.onDatagram(badFrag, badFrag.size) is UdpFrameReassembler.ReassemblyResult.Incomplete)
+    @Test
+    fun `datagrams made by the PC are understood, also with one lost`() {
+        assertEquals(UdpFrameReassembler.UDP_MAX_PAYLOAD.toString(), vectors["udp_max_payload"])
+        assertEquals(UdpFrameReassembler.FEC_GROUP_SIZE.toString(), vectors["udp_fec_group"])
+        val sent = List(3) { vector("udp_frame$it") }
+        val expected = ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD + 40) { (it * 7 + 13).toByte() }
+        for (lost in 0..2) {
+            val reassembler = UdpFrameReassembler()
+            val results = sent.filterIndexed { i, _ -> i != lost }.map { reassembler.onDatagram(it, it.size) }
+            val complete = results.last() as UdpFrameReassembler.ReassemblyResult.Complete
+            assertArrayEquals(expected, complete.data.copyOf(complete.size))
+            assertTrue(complete.isKeyFrame)
+            assertEquals(0x01020304, reassembler.lastSendTsUs)
+        }
     }
 
     @Test

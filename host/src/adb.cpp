@@ -179,9 +179,10 @@ bool Adb::launch_app(const std::string& serial, uint16_t port, std::string& err)
     return true;
 }
 
-bool Adb::app_installed(const std::string& serial) {
+std::optional<bool> Adb::app_installed(const std::string& serial) {
     const auto r = run(serial, L"shell pm list packages com.twinscreen.app");
-    return r.ok() && r.output.find("package:com.twinscreen.app") != std::string::npos;
+    if (!r.ok()) return std::nullopt;
+    return r.output.find("package:com.twinscreen.app") != std::string::npos;
 }
 
 std::string Adb::app_version(const std::string& serial) {

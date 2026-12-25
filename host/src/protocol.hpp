@@ -218,14 +218,16 @@ struct StreamSize {
     double scale = 1.0;
     if (hello.max_width > 0) scale = std::min(scale, static_cast<double>(hello.max_width) / src_w);
     if (hello.max_height > 0) scale = std::min(scale, static_cast<double>(hello.max_height) / src_h);
-    for (int guard = 0; guard < 200; ++guard) {
+    for (int guard = 0; guard < 600; ++guard) {
         const auto w = static_cast<uint16_t>(static_cast<int>(src_w * scale) / 8 * 8);
         const auto h = static_cast<uint16_t>(static_cast<int>(src_h * scale) / 2 * 2);
-        const uint32_t blocks = static_cast<uint32_t>((w + 15) / 16) * static_cast<uint32_t>((h + 15) / 16);
-        if (w >= 64 && h >= 64 && (hello.max_blocks_per_frame == 0 || blocks <= hello.max_blocks_per_frame)) {
+        // Lo que cuenta es el tamaño codificado: AMF redondea el ancho a 64 en HEVC (1800 sale como 1856).
+        const uint32_t coded_w = (w + 63u) / 64 * 64;
+        const uint32_t blocks = coded_w / 16 * ((h + 15u) / 16);
+        if (w >= 64 && h >= 64 && (hello.max_width == 0 || coded_w <= hello.max_width) && (hello.max_blocks_per_frame == 0 || blocks <= hello.max_blocks_per_frame)) {
             return {w, h};
         }
-        scale *= 0.99;
+        scale *= 0.9975;
     }
     return {
         std::max<uint16_t>(64, static_cast<uint16_t>(src_w / 2 / 8 * 8)),

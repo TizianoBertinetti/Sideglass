@@ -56,9 +56,11 @@ private:
     bool is_err_;
 };
 
+const char* g_file_name = "sideglass.log";
+
 std::ofstream& log_file() {
     static std::ofstream f = [] {
-        const auto path = app_data_dir() / "sideglass.log";
+        const auto path = app_data_dir() / g_file_name;
         keep_previous_log(path);
         return std::ofstream(path, std::ios::trunc);
     }();
@@ -72,7 +74,8 @@ LogSink& LogSink::instance() {
     return sink;
 }
 
-void LogSink::install(bool echo) {
+void LogSink::install(bool echo, const char* file_name) {
+    g_file_name = file_name;
     static SinkBuf out_buf(echo ? std::cout.rdbuf() : nullptr, false);
     static SinkBuf err_buf(echo ? std::cerr.rdbuf() : nullptr, true);
     std::cout.rdbuf(&out_buf);

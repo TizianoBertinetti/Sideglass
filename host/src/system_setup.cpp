@@ -274,7 +274,7 @@ bool download_and_install_driver() {
 
     const auto zip = dir / L"vdd.zip";
     const auto dl = run_process(system32(L"curl.exe"),
-                                std::format(L"-fsSL --proto =https --max-time 300 -o \"{}\" {}", zip.wstring(), kVddUrl),
+                                std::format(L"-q -fsSL --proto =https --max-time 300 -o \"{}\" {}", zip.wstring(), kVddUrl),
                                 310'000);
     const auto data = dl.ok() ? read_file(zip) : std::nullopt;
     if (!data) {

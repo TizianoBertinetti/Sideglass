@@ -8,6 +8,7 @@
 #include "app_paths.hpp"
 #include "frame_scheduler.hpp"
 #include "logic.hpp"
+#include "udp_stream.hpp"
 
 #include <objbase.h>
 #include <mmsystem.h>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -34,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace twinscreen {
@@ -256,77 +259,6 @@ void ensure_sdr_if_virtual(const twinscreen::DisplayInfo& d, const HostConfig& c
     }
 }
 
-// Delay-based adaptive bitrate for Wi-Fi (same idea as WebRTC's GCC, much simplified).
-// The client measures how much the one-way delay grows above its minimum ("queue delay"): that is
-// the network buffer filling up, and it shows up *before* packets get lost. React to it fast,
-// recover slowly. A missing report also counts as congestion (the control path is choking too).
-class RateController {
-public:
-    RateController(uint32_t start_bps, uint32_t max_bps)
-        : bitrate_(start_bps), max_(max_bps), min_(std::min<uint32_t>(1'500'000, max_bps)) {}
-
-    // Returns the new bitrate if it changed.
-    std::optional<uint32_t> on_feedback(const twinscreen::Feedback& fb, Clock::time_point now) {
-        std::lock_guard lock(mtx_);
-        last_feedback_ = now;
-        const uint32_t before = bitrate_;
-        if (fb.queue_delay_ms > 80 || fb.lost_frames > 1) {
-            decrease(0.65, now);
-        } else if (fb.queue_delay_ms > 35 || fb.lost_frames == 1) {
-            decrease(0.85, now);
-        } else if (fb.queue_delay_ms < 15 && now - last_change_ >= std::chrono::milliseconds(750) &&
-                   static_cast<uint64_t>(fb.recv_kbps) * 1000ULL >= static_cast<uint64_t>(bitrate_) * 55ULL / 100ULL) {
-            bitrate_ = std::min<uint32_t>(max_, bitrate_ + std::max<uint32_t>(300'000, bitrate_ / 12));
-            last_change_ = now;
-        }
-        last_queue_delay_ = fb.queue_delay_ms;
-        return bitrate_ != before ? std::optional<uint32_t>(bitrate_) : std::nullopt;
-    }
-
-    std::optional<uint32_t> on_tick(Clock::time_point now) {
-        std::lock_guard lock(mtx_);
-        if (last_feedback_ == Clock::time_point{} || now - last_feedback_ < std::chrono::milliseconds(1200)) {
-            return std::nullopt;
-        }
-        const uint32_t before = bitrate_;
-        decrease(0.7, now);
-        last_feedback_ = now; // at most one cut per silent interval
-        return bitrate_ != before ? std::optional<uint32_t>(bitrate_) : std::nullopt;
-    }
-
-    void arm(Clock::time_point now) {
-        std::lock_guard lock(mtx_);
-        last_feedback_ = now;
-    }
-
-    uint32_t bitrate() {
-        std::lock_guard lock(mtx_);
-        return bitrate_;
-    }
-    uint16_t queue_delay() {
-        std::lock_guard lock(mtx_);
-        return last_queue_delay_;
-    }
-
-private:
-    void decrease(double factor, Clock::time_point now) {
-        // One cut per ~300 ms: reports keep showing the old queue for a while after a cut.
-        if (now - last_cut_ < std::chrono::milliseconds(300)) return;
-        bitrate_ = std::max<uint32_t>(min_, static_cast<uint32_t>(bitrate_ * factor));
-        last_cut_ = now;
-        last_change_ = now;
-    }
-
-    std::mutex mtx_;
-    uint32_t bitrate_;
-    uint32_t max_;
-    uint32_t min_;
-    uint16_t last_queue_delay_ = 0;
-    Clock::time_point last_feedback_{};
-    Clock::time_point last_change_{};
-    Clock::time_point last_cut_{};
-};
-
 // Paces UDP datagrams at a fixed rate so a frame leaves as a smooth stream instead of a burst that
 // overflows the Wi-Fi access point queue (bufferbloat -> seconds of latency).
 class UdpPacer {
@@ -450,15 +382,22 @@ struct StageStats {
 } // namespace
 
 uint32_t parse_bitrate(std::string_view text) {
-    if (text.empty()) return 20'000'000;
-    char suffix = text.back();
-    if (suffix == 'M' || suffix == 'm') {
-        return static_cast<uint32_t>(std::stod(std::string(text.substr(0, text.size() - 1))) * 1'000'000.0);
+    double scale = 1.0;
+    std::string number(text);
+    if (!number.empty()) {
+        const char suffix = number.back();
+        if (suffix == 'M' || suffix == 'm') scale = 1'000'000.0;
+        else if (suffix == 'K' || suffix == 'k') scale = 1'000.0;
+        if (scale > 1.0) number.pop_back();
     }
-    if (suffix == 'K' || suffix == 'k') {
-        return static_cast<uint32_t>(std::stod(std::string(text.substr(0, text.size() - 1))) * 1'000.0);
+    double value = 0;
+    const char* end = number.data() + number.size();
+    const auto [read, error] = std::from_chars(number.data(), end, value);
+    const double bps = value * scale;
+    if (error != std::errc{} || read != end || !(bps >= 500'000.0 && bps <= 500'000'000.0)) {
+        throw std::runtime_error(std::format("Bitrate inválido: {} (por ejemplo 20M, 800K o 20000000)", text));
     }
-    return static_cast<uint32_t>(std::stoul(std::string(text)));
+    return static_cast<uint32_t>(bps);
 }
 
 std::string handshake_alert(HandshakeResult result, std::string_view ip, uint16_t client_version) {
@@ -692,7 +631,8 @@ void serve_client(
     Pipeline pipeline;
     std::string err;
     if (!pipeline.init(cfg, hello, use_udp, start_bitrate, requested_codec, err)) {
-        std::cerr << "[host] " << err << "\n";
+        if (err.find(twinscreen::kRotatedMonitor) != std::string::npos) raise_alert(sink, twinscreen::kRotatedMonitor);
+        else std::cerr << "[host] " << err << "\n";
         return;
     }
     {
@@ -916,7 +856,6 @@ void serve_client(
         uint32_t next_frame_id = 1;
         int consecutive_udp_errors = 0;
         std::vector<uint8_t> dgram(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload);
-        std::array<uint8_t, twinscreen::kUdpMaxPayload> parity_buf{};
         std::vector<uint8_t> wire(dgram.size() + twinscreen::kUdpOverhead);
         auto send_datagram = [&](size_t len) {
             const size_t sealed = udp_sealer.seal(std::span<const uint8_t>(dgram.data(), len), wire.data());
@@ -934,58 +873,23 @@ void serve_client(
                 // pace every 2 datagrams to halve high-priority spin-wait overhead.
                 pacer.set_rate_bps(std::clamp(rate.bitrate() * 2.2, 2.5e6, 60e6));
                 const uint32_t frame_id = next_frame_id++;
-                const uint32_t frame_size = static_cast<uint32_t>(pkt.payload.size());
-                const uint16_t frag_count = static_cast<uint16_t>(
-                    (frame_size + twinscreen::kUdpMaxPayload - 1) / twinscreen::kUdpMaxPayload);
-                parity_buf.fill(0);
-                uint16_t in_group = 0;
-                uint16_t group_idx = 0;
                 size_t unpaced_bytes = 0;
-
-                for (uint16_t frag_idx = 0; frag_idx < frag_count; ++frag_idx) {
-                    const size_t offset = static_cast<size_t>(frag_idx) * twinscreen::kUdpMaxPayload;
-                    const size_t chunk_len = std::min(twinscreen::kUdpMaxPayload, pkt.payload.size() - offset);
-                    const uint8_t* src = pkt.payload.data() + offset;
-                    for (size_t b = 0; b < chunk_len; ++b) {
-                        parity_buf[b] ^= src[b];
-                    }
-                    unpaced_bytes += twinscreen::kUdpHeaderSize + chunk_len + twinscreen::kUdpOverhead + 28;
-                    if ((frag_idx & 1) == 0 || frag_idx + 1 == frag_count) {
-                        pacer.wait_and_account(unpaced_bytes);
-                        unpaced_bytes = 0;
-                    }
-                    const auto uhdr = twinscreen::encode_udp_header(
-                        pkt.flags, frame_id, frag_idx, frag_count, frame_size, host_us());
-                    std::memcpy(dgram.data(), uhdr.data(), twinscreen::kUdpHeaderSize);
-                    std::memcpy(dgram.data() + twinscreen::kUdpHeaderSize, src, chunk_len);
-                    const int sent = send_datagram(twinscreen::kUdpHeaderSize + chunk_len);
-                    if (sent == SOCKET_ERROR) {
-                        const int werr = WSAGetLastError();
-                        if ((werr == WSAENETUNREACH || werr == WSAENETDOWN || werr == WSAEHOSTUNREACH) &&
-                            ++consecutive_udp_errors > 30) {
-                            ok = false;
-                            break;
+                ok = twinscreen::split_frame(
+                    pkt.payload, pkt.flags, frame_id, dgram,
+                    [&](size_t len, bool flush) {
+                        unpaced_bytes += len + twinscreen::kUdpOverhead + 28;
+                        if (flush) pacer.wait_and_account(std::exchange(unpaced_bytes, 0));
+                    },
+                    host_us,
+                    [&](size_t len) {
+                        if (send_datagram(len) != SOCKET_ERROR) {
+                            consecutive_udp_errors = 0;
+                            return true;
                         }
-                    } else {
-                        consecutive_udp_errors = 0;
-                    }
-
-                    ++in_group;
-                    if (in_group == twinscreen::kFecGroupSize || frag_idx + 1 == frag_count) {
-                        pacer.wait_and_account(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload +
-                                               twinscreen::kUdpOverhead + 28);
-                        const auto phdr = twinscreen::encode_udp_header(
-                            static_cast<uint8_t>(pkt.flags | twinscreen::kFrameFlagFecParity),
-                            frame_id, group_idx, frag_count, frame_size, host_us());
-                        std::memcpy(dgram.data(), phdr.data(), twinscreen::kUdpHeaderSize);
-                        std::memcpy(dgram.data() + twinscreen::kUdpHeaderSize, parity_buf.data(),
-                                    twinscreen::kUdpMaxPayload);
-                        send_datagram(twinscreen::kUdpHeaderSize + twinscreen::kUdpMaxPayload);
-                        parity_buf.fill(0);
-                        in_group = 0;
-                        ++group_idx;
-                    }
-                }
+                        const int werr = WSAGetLastError();
+                        return !((werr == WSAENETUNREACH || werr == WSAENETDOWN || werr == WSAEHOSTUNREACH) &&
+                                 ++consecutive_udp_errors > 30);
+                    });
             } else {
                 ok = channel.send(client.get(), pkt.header, pkt.payload);
             }
@@ -1074,8 +978,8 @@ void serve_client(
             rate.on_tick(t1);
             const uint32_t target_bps = rate.bitrate();
             if (target_bps != last_applied_bitrate) {
-                pipeline.encoder->set_bitrate(target_bps);
-                last_applied_bitrate = target_bps;
+                // NVENC lo rechaza con un cuadro pendiente: se reintenta en la próxima vuelta.
+                if (pipeline.encoder->set_bitrate(target_bps)) last_applied_bitrate = target_bps;
             }
             const int64_t now_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(t1 - session_start).count();
@@ -1106,15 +1010,8 @@ void serve_client(
                            send_queue.pending_video.load(std::memory_order_relaxed) < kMaxPendingVideo;
                 });
             } else {
-                ID3D11Texture2D* frame_tex = nullptr;
-                pipeline.capture.acquire_read_slot(frame_tex);
-                struct SlotLease {
-                    twinscreen::DxgiCapture& cap;
-                    ~SlotLease() { cap.release_read_slot(); }
-                } slot_lease{pipeline.capture};
-
                 bool produced = false;
-                if (ID3D11Texture2D* input = pipeline.encoder_input(frame_tex)) {
+                if (ID3D11Texture2D* input = pipeline.encoder_input(pipeline.capture.frame_texture())) {
                     const auto t2 = Clock::now();
                     const int64_t pts_100ns =
                         std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - start_time).count() / 100;

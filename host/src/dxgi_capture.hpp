@@ -5,12 +5,14 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
-#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace twinscreen {
+
+inline constexpr const char* kRotatedMonitor =
+    "El monitor está girado: en Configuración > Pantalla de Windows, poné la orientación «Horizontal».";
 
 class DxgiCapture {
 public:
@@ -32,16 +34,15 @@ public:
     [[nodiscard]] ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
     [[nodiscard]] ID3D11Multithread* multithread() const noexcept { return multithread_.Get(); }
     [[nodiscard]] ID3D11Texture2D* frame_texture() const noexcept {
-        return frame_tex_[front_idx_.load(std::memory_order_acquire)].Get();
+        return frame_tex_[front_idx_].Get();
     }
-    int acquire_read_slot(ID3D11Texture2D*& out_tex) noexcept;
-    void release_read_slot() noexcept;
     [[nodiscard]] bool needs_reinit() const noexcept { return needs_reinit_; }
     [[nodiscard]] uint16_t width() const noexcept { return width_; }
     [[nodiscard]] uint16_t height() const noexcept { return height_; }
 
 private:
     int pick_back_slot() const noexcept;
+    void sync_raw();
     bool create_duplication(std::string& error_out);
     bool init_cursor_pipeline(std::string& error_out);
     void raise_gpu_priority();
@@ -57,8 +58,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> raw_desktop_tex_;          // Clean desktop without cursor
     Microsoft::WRL::ComPtr<ID3D11Texture2D> frame_tex_[kFrameSlots];   // Ring-buffered GPU textures
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> frame_rtv_[kFrameSlots];
-    std::atomic<int> front_idx_{0};
-    std::atomic<int> locked_slot_{-1};
+    int front_idx_ = 0;
 
     // GPU cursor quad pipeline (replaces GDI GetDC/DrawIconEx)
     Microsoft::WRL::ComPtr<ID3D11VertexShader> cursor_vs_;

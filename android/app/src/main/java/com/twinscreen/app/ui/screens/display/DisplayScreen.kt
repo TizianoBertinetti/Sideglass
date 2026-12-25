@@ -71,6 +71,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Lo que se espera al segundo dedo antes de apretar el botón: si llega después, ya hubo un clic. */
+private const val SECOND_FINGER_MS = 90L
+
 @Composable
 fun DisplayScreen(
     host: HostEndpoint,
@@ -272,7 +275,7 @@ fun DisplayScreen(
                         try {
                             while (true) {
                                 val event = if (!sentDown && !isMultiTouch && touchEnabledState) {
-                                    val rem = 35L - (System.currentTimeMillis() - downTimeMs)
+                                    val rem = SECOND_FINGER_MS - (System.currentTimeMillis() - downTimeMs)
                                     if (rem > 0L) {
                                         val ev = withTimeoutOrNull(rem) { awaitPointerEvent() }
                                         if (ev == null) {
@@ -307,6 +310,11 @@ fun DisplayScreen(
                                         if (prevY != null) {
                                             twoFingerAccumY += (avgY - prevY)
                                             if (kotlin.math.abs(twoFingerAccumY) >= scrollStepPx) {
+                                                if (!didTwoFingerScroll && touchEnabledState) {
+                                                    // La rueda de Windows actúa donde está el cursor.
+                                                    val avgX = (pair[0].position.x + pair[1].position.x) * 0.5f
+                                                    enqueueAction(1, normX(avgX), normY(avgY))
+                                                }
                                                 didTwoFingerScroll = true
                                                 val steps = (twoFingerAccumY / scrollStepPx).toInt()
                                                 twoFingerAccumY -= steps * scrollStepPx
@@ -335,7 +343,7 @@ fun DisplayScreen(
                                             (mainChange.position.x - downX).toDouble(),
                                             (mainChange.position.y - downY).toDouble(),
                                         ) >= dragSlopPx
-                                        if (!sentDown && (movedFar || System.currentTimeMillis() - downTimeMs >= 35L)) {
+                                        if (!sentDown && (movedFar || System.currentTimeMillis() - downTimeMs >= SECOND_FINGER_MS)) {
                                             enqueueAction(0, normX(downX), normY(downY))
                                             sentDown = true
                                         }
