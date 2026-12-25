@@ -231,6 +231,22 @@ class H264Decoder(
         fun supportsHardwareHevc(): Boolean =
             findDecoders(MediaFormat.MIMETYPE_VIDEO_HEVC).any { !isSoftwareCodec(it) }
 
+        /** What both H.264 and (if there is hardware for it) HEVC can take: the PC picks the codec. */
+        fun commonLimits(): DecoderLimits {
+            val avc = probeLimits(MediaFormat.MIMETYPE_VIDEO_AVC)
+            if (!supportsHardwareHevc()) return avc
+            val hevc = probeLimits(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            return DecoderLimits(
+                maxWidth = minPositive(avc.maxWidth, hevc.maxWidth),
+                maxHeight = minPositive(avc.maxHeight, hevc.maxHeight),
+                maxBlocksPerFrame = minPositive(avc.maxBlocksPerFrame, hevc.maxBlocksPerFrame),
+                name = "${avc.name}+${hevc.name}",
+            )
+        }
+
+        /** 0 = unknown: the other one decides. */
+        private fun minPositive(a: Int, b: Int): Int = if (a <= 0) b else if (b <= 0) a else minOf(a, b)
+
         fun probeLimits(mime: String = MediaFormat.MIMETYPE_VIDEO_AVC): DecoderLimits {
             val info = findDecoders(mime).firstOrNull() ?: return DecoderLimits(0, 0, 0)
             return runCatching {

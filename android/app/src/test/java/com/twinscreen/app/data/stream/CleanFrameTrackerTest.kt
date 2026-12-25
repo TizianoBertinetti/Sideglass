@@ -26,4 +26,20 @@ class CleanFrameTrackerTest {
         t.onLoss()
         assertTrue(t.shouldRequest(20))
     }
+
+    @Test
+    fun aNewDecoderWaitsForACompleteFrameAndKeepsAsking() {
+        val t = CleanFrameTracker(repeatMs = 400)
+        assertFalse(t.accepts(isKeyFrame = false))
+        assertTrue(t.shouldRequest(0))
+        assertTrue(t.accepts(isKeyFrame = true))
+        t.onLoss() // the decoder was busy and could not take it
+        assertFalse(t.accepts(isKeyFrame = false))
+        assertTrue(t.shouldRequest(400))
+        t.onDecoded(isKeyFrame = true)
+        t.onKeyFrame()
+        assertTrue(t.accepts(isKeyFrame = false))
+        t.restart()
+        assertFalse(t.accepts(isKeyFrame = false))
+    }
 }

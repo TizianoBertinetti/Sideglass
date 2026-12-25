@@ -91,7 +91,7 @@ Los nombres internos conservan el nombre viejo del proyecto: el namespace C++ `t
    - `Adb::launch_app()` abre `MainActivity` con los extras `host=127.0.0.1` y `port=55101`.
 3. En la tablet, `PairingProvider.openFile()` comprueba que quien llama sea el shell de adb, lee el enlace y guarda la clave con `PairingStore`.
 4. `MainActivity.parseAutoConnect()` lee los extras y pide la conexión.
-5. `TwinScreenStreamClient.streamToSurface()` abre el TCP y hace el handshake con `Secure.clientHandshake()`.
+5. `TwinScreenStreamClient.streamToSurface()` crea un `StreamSession`, que dura una conexión: abre el TCP y hace el handshake con `Secure.clientHandshake()`.
 
 El proveedor guarda la clave en un hilo aparte, así que puede no estar lista cuando la app se abre. Por eso `DisplayScreen.kt` permite un reintento incluso ante un error de emparejamiento.
 
@@ -252,6 +252,7 @@ Al recrearse la superficie puede haber dos sesiones superpuestas. `sessionGenera
 | Cupo de handshakes lleno | Se descarta el más viejo de la IP que más ocupa (`handshake_to_drop()`) |
 | Red lenta | Con 2 cuadros pendientes se saltean codificaciones. Nunca se tira un cuadro ya codificado, porque los siguientes dependen de él |
 | Pérdida en Wi-Fi | La app sigue decodificando y pide un cuadro completo; repite el pedido cada 400 ms hasta que llega (`CleanFrameTracker`) |
+| Arranque de la imagen | Por cable y por Wi-Fi, el decodificador espera un cuadro completo antes de dibujar; si no lo pudo tomar, lo vuelve a pedir |
 | Se desenchufa el cable USB | Con el aviso de Android de que se sacó el cable (o tras un reintento fallido), la app busca durante 8 s la misma PC en la red, por su clave, y sigue por Wi-Fi. Al enchufarlo de nuevo, la PC la devuelve al cable |
 | TCP mudo | La PC manda un Ping cada 2 s sin tráfico; la app corta a los 10 s |
 | App muda en Wi-Fi | La PC cierra la sesión a los 10 s |
