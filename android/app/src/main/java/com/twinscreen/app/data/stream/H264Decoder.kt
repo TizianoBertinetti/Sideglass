@@ -228,8 +228,6 @@ class H264Decoder(
             return hw.filter(::lowLatency) + hw.filterNot(::lowLatency) + all.filter(::isSoftwareCodec)
         }
 
-        fun findAvcDecoders(): List<MediaCodecInfo> = findDecoders(MediaFormat.MIMETYPE_VIDEO_AVC)
-
         fun supportsHardwareHevc(): Boolean =
             findDecoders(MediaFormat.MIMETYPE_VIDEO_HEVC).any { !isSoftwareCodec(it) }
 
