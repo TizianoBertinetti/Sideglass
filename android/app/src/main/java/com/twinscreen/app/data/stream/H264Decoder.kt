@@ -11,6 +11,7 @@ import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -211,8 +212,14 @@ class H264Decoder(
         private fun isSoftwareCodec(info: MediaCodecInfo): Boolean =
             info.name.startsWith("c2.android.", true) || info.name.startsWith("OMX.google.", true)
 
-        fun findDecoders(mime: String): List<MediaCodecInfo> {
-            val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+        /** The device's codecs don't change while the app runs, and each connection asks for them several times. */
+        private val installedCodecs by lazy { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
+        private val decodersByMime = ConcurrentHashMap<String, List<MediaCodecInfo>>()
+
+        fun findDecoders(mime: String): List<MediaCodecInfo> = decodersByMime.getOrPut(mime) { sortedDecoders(mime) }
+
+        private fun sortedDecoders(mime: String): List<MediaCodecInfo> {
+            val all = installedCodecs.filter { info ->
                 !info.isEncoder &&
                     info.supportedTypes.any { it.equals(mime, true) } &&
                     !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) &&

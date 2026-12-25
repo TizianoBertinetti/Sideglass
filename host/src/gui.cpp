@@ -10,7 +10,6 @@
 #include "log_sink.hpp"
 #include "net_raii.hpp"
 #include "process_util.hpp"
-#include "qr.hpp"
 #include "system_setup.hpp"
 #include "update_check.hpp"
 #include "updater.hpp"
@@ -1267,7 +1266,12 @@ void Panel::sub_label(std::string_view text) {
 
 // Always black on white with a quiet zone, in both themes, so the camera reads it.
 void Panel::draw_qr(const std::string& text, float max_side) {
-    const auto code = qr::encode(text);
+    // Building the code is slow and the text rarely changes: it is kept between frames.
+    if (text != qr_text_) {
+        qr_code_ = qr::encode(text);
+        qr_text_ = text;
+    }
+    const auto& code = qr_code_;
     if (!code) return;
     const float cell = std::floor(std::max(2.0f, max_side / static_cast<float>(code->size + 8)));
     const float side = cell * static_cast<float>(code->size + 8);

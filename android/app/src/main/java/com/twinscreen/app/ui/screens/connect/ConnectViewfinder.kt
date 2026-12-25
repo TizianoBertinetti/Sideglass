@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -54,13 +54,7 @@ internal fun Viewfinder(found: Int, modifier: Modifier = Modifier) {
     )
     val searching = found == 0
 
-    val transition = rememberInfiniteTransition(label = "scan")
-    val scan by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Reverse),
-        label = "scanY",
-    )
+    val scan = if (searching) rememberScan() else null
     val metrics = LocalContext.current.resources.displayMetrics
     val screenW = maxOf(metrics.widthPixels, metrics.heightPixels)
     val screenH = minOf(metrics.widthPixels, metrics.heightPixels)
@@ -101,9 +95,19 @@ internal fun Viewfinder(found: Int, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun rememberScan(): State<Float> =
+    rememberInfiniteTransition(label = "scan").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Reverse),
+        label = "scanY",
+    )
+
+/** [scan] is only read while drawing: the sweep repaints the canvas without recomposing the screen. */
+@Composable
 private fun ViewfinderCanvas(
     searching: Boolean,
-    scan: Float,
+    scan: State<Float>?,
     colors: ViewfinderColors,
     modifier: Modifier = Modifier,
 ) {
@@ -130,8 +134,8 @@ private fun ViewfinderCanvas(
         drawLine(colors.muted.copy(alpha = 0.5f), Offset(cx - ch, cy), Offset(cx + ch, cy), strokeWidth = 1.dp.toPx())
         drawLine(colors.muted.copy(alpha = 0.5f), Offset(cx, cy - ch), Offset(cx, cy + ch), strokeWidth = 1.dp.toPx())
 
-        if (searching) {
-            drawViewfinderScanLine(left, top, right, bottom, scan, colors.accent)
+        if (scan != null) {
+            drawViewfinderScanLine(left, top, right, bottom, scan.value, colors.accent)
         }
         drawViewfinderBrackets(left, top, right, bottom, if (searching) colors.accent else colors.ok)
     }

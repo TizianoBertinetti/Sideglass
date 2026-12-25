@@ -579,11 +579,16 @@ void Panel::draw_system_log() {
     ImGui::PushFont(fonts_.mono, 13.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(dp(8), dp(3)));
     if (ImGui::BeginChild("loglines", ImVec2(0, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
-        for (const auto& l : log_) {
-            const bool err = l.find(" ! ") != std::string::npos || l.find("ERROR") != std::string::npos;
-            ImGui::PushStyleColor(ImGuiCol_Text, err ? palette_.danger : palette_.muted);
-            ImGui::TextUnformatted(l.c_str());
-            ImGui::PopStyleColor();
+        ImGuiListClipper visible;
+        visible.Begin(static_cast<int>(log_.size()));
+        while (visible.Step()) {
+            for (int i = visible.DisplayStart; i < visible.DisplayEnd; ++i) {
+                const std::string& l = log_[static_cast<size_t>(i)];
+                const bool err = l.find(" ! ") != std::string::npos || l.find("ERROR") != std::string::npos;
+                ImGui::PushStyleColor(ImGuiCol_Text, err ? palette_.danger : palette_.muted);
+                ImGui::TextUnformatted(l.c_str());
+                ImGui::PopStyleColor();
+            }
         }
         if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4) ImGui::SetScrollHereY(1.0f);
     }

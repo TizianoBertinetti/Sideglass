@@ -12,6 +12,7 @@
 #include <d3d11.h>
 
 #include "imgui.h"
+#include "qr.hpp"
 
 #include <array>
 #include <atomic>
@@ -273,7 +274,7 @@ private:
                         const ImVec2& size, const ImVec4& text);
     bool primary_button(const char* lbl);
     void sub_label(std::string_view text);
-    static void draw_qr(const std::string& text, float max_side);
+    void draw_qr(const std::string& text, float max_side);
     void draw_topbar(const LiveStats& st);
     void draw_notice(const Snap& s);
 
@@ -348,6 +349,8 @@ private:
     std::atomic<bool> tour_installed_{false};
     std::atomic<bool> tour_paired_{false};
     std::deque<std::string> log_;
+    std::string qr_text_;
+    std::optional<qr::Code> qr_code_;
     uint64_t log_seq_ = 0;
     std::array<float, kHist> fps_hist_{};
     int hist_pos_ = 0;
