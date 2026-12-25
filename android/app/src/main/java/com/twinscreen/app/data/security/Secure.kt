@@ -103,9 +103,11 @@ object Secure {
     fun parsePairingUri(text: String): Pair<ByteArray, String>? {
         val uri = runCatching { URI(text.trim()) }.getOrNull() ?: return null
         if (uri.scheme != "sideglass" || uri.authority != "pair") return null
-        val query = uri.rawQuery?.split('&')?.associate {
-            it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
-        } ?: return null
+        val query = runCatching {
+            uri.rawQuery?.split('&')?.associate {
+                it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
+            }
+        }.getOrNull() ?: return null
         if (query["v"] != PROTOCOL_VERSION.toString()) return null
         val key = runCatching { Base64.getUrlDecoder().decode(query["k"].orEmpty()) }.getOrNull() ?: return null
         if (key.size != KEY_SIZE) return null

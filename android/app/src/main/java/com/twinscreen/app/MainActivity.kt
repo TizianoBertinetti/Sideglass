@@ -19,6 +19,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.google.mlkit.common.MlKitException
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -56,7 +57,13 @@ class MainActivity : ComponentActivity() {
         GmsBarcodeScanning.getClient(this, options).startScan()
             .addOnSuccessListener { vm.pairWithQr(it.rawValue.orEmpty()) }
             .addOnFailureListener {
-                vm.onPairingError("No se pudo abrir el lector de QR (${it.message}): escribí el código")
+                when ((it as? MlKitException)?.errorCode) {
+                    MlKitException.CODE_SCANNER_CANCELLED -> Unit
+                    MlKitException.CODE_SCANNER_UNAVAILABLE -> vm.onPairingError(
+                        "Google todavía está bajando el lector de QR: probá en un minuto o escribí el código",
+                    )
+                    else -> vm.onPairingError("No se pudo abrir el lector de QR (${it.message}): escribí el código")
+                }
             }
     }
 
@@ -69,7 +76,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        autoConnect = parseAutoConnect(intent)
+        // Recreated (theme, font size, split screen): the old launch intent must not cut the current session.
+        if (savedInstanceState == null) autoConnect = parseAutoConnect(intent)
 
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         multicastLock = wifi?.createMulticastLock("TwinScreenDiscovery")?.apply {

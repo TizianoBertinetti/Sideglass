@@ -24,7 +24,7 @@ import java.net.SocketTimeoutException
 class UdpDiscoveryClient(
     private val port: Int = 55100,
 ) {
-    fun discoverHosts(): Flow<List<HostEndpoint>> = channelFlow {
+    fun discoverHosts(sweepAfterMs: Long = SWEEP_AFTER_MS): Flow<List<HostEndpoint>> = channelFlow {
         val hosts = LinkedHashMap<String, HostEndpoint>()
         val probeSocket = DatagramSocket().apply {
             broadcast = true
@@ -62,7 +62,7 @@ class UdpDiscoveryClient(
                     var lastSweepMs = 0L
                     while (isActive) {
                         val now = System.currentTimeMillis()
-                        val sweep = shouldSweep(now - startMs, now - lastSweepMs, hosts.isNotEmpty())
+                        val sweep = shouldSweep(now - startMs, now - lastSweepMs, hosts.isNotEmpty(), sweepAfterMs)
                         if (sweep) lastSweepMs = now
                         sendProbes(probeSocket, pingBytes, sweep)
                         delay(4000L)
@@ -126,10 +126,11 @@ class UdpDiscoveryClient(
         val selfOctet = bytes[3].toInt() and 0xFF
         val targetBytes = bytes.copyOf()
 
-        // First try subnet broadcast (.255)
-        targetBytes[3] = 255.toByte()
+        // First the subnet broadcast: .255 only on a /24, mesh and office networks are larger
         runCatching {
-            val bcast = InetAddress.getByAddress(targetBytes)
+            targetBytes[3] = 255.toByte()
+            val own = NetworkInterface.getByInetAddress(localIp)?.interfaceAddresses?.firstOrNull { it.address == localIp }
+            val bcast = own?.broadcast ?: InetAddress.getByAddress(targetBytes)
             socket.send(DatagramPacket(payload, payload.size, bcast, port))
         }
 
@@ -170,13 +171,19 @@ class UdpDiscoveryClient(
     }
 }
 
+internal const val SWEEP_AFTER_MS = 6_000L
+
 /**
  * The beacon and the subnet broadcast find the PC on normal networks. Probing all 254 addresses (some
  * networks drop broadcasts) is left for when nothing showed up, and only every 30 s: it can trip
  * alarms on office networks and uses battery.
  */
-internal fun shouldSweep(sinceStartMs: Long, sinceLastSweepMs: Long, foundAny: Boolean): Boolean =
-    !foundAny && sinceStartMs >= 6_000 && sinceLastSweepMs >= 30_000
+internal fun shouldSweep(
+    sinceStartMs: Long,
+    sinceLastSweepMs: Long,
+    foundAny: Boolean,
+    afterMs: Long = SWEEP_AFTER_MS,
+): Boolean = !foundAny && sinceStartMs >= afterMs && sinceLastSweepMs >= 30_000
 
 /** `SIDEGLASS|2|name|port|w|h|fps|keyId`; `TWINSCREEN|...` is a PC with the old version. */
 internal fun parseBeacon(text: String, ip: String): HostEndpoint? {

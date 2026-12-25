@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicReference
  * @param keyFor pairing key for the key id announced by the PC (null = not paired).
  */
 class TwinScreenStreamClient(
-    private val screenSizeMm: Pair<Int, Int> = 0 to 0,
+    private val screenSizeMm: () -> Pair<Int, Int> = { 0 to 0 },
     private val keyFor: (String) -> ByteArray?,
 ) {
     companion object {
@@ -219,8 +219,9 @@ class TwinScreenStreamClient(
             putShort(limits.maxWidth.coerceIn(0, 65535).toShort())
             putShort(limits.maxHeight.coerceIn(0, 65535).toShort())
             putInt(limits.maxBlocksPerFrame)
-            putShort(screenSizeMm.first.coerceIn(0, 65535).toShort())
-            putShort(screenSizeMm.second.coerceIn(0, 65535).toShort())
+            val (widthMm, heightMm) = screenSizeMm()
+            putShort(widthMm.coerceIn(0, 65535).toShort())
+            putShort(heightMm.coerceIn(0, 65535).toShort())
         }
         synchronized(sendLock) {
             out.write(buf.array(), 0, 28)

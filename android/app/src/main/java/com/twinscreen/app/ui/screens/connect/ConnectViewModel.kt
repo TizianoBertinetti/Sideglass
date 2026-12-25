@@ -2,6 +2,7 @@ package com.twinscreen.app.ui.screens.connect
 
 import android.app.Application
 import android.content.Context
+import android.net.wifi.WifiManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.twinscreen.app.data.discovery.UdpDiscoveryClient
@@ -102,11 +103,21 @@ class ConnectViewModel(
     }
 
     /** The cable was unplugged: the same PC, by its pairing key, on the Wi-Fi network. */
-    suspend fun findOverWifi(keyId: String): HostEndpoint? = withTimeoutOrNull(WIFI_SEARCH_MS) {
-        discoveryClient.discoverHosts()
-            .mapNotNull { hosts -> hosts.firstOrNull { it.compatible && it.keyId == keyId } }
-            .catch { }
-            .firstOrNull()
+    suspend fun findOverWifi(keyId: String): HostEndpoint? {
+        // While streaming the activity lets this lock go, and without it Android drops the PC's announcements.
+        val wifi = getApplication<Application>().getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val lock = wifi?.createMulticastLock("SideGlassCableOut")?.apply { setReferenceCounted(false) }
+        runCatching { lock?.acquire() }
+        try {
+            return withTimeoutOrNull(WIFI_SEARCH_MS) {
+                discoveryClient.discoverHosts(sweepAfterMs = 3_000)
+                    .mapNotNull { hosts -> hosts.firstOrNull { it.compatible && it.keyId == keyId } }
+                    .catch { }
+                    .firstOrNull()
+            }
+        } finally {
+            runCatching { lock?.release() }
+        }
     }
 
     fun connectManual() {
@@ -165,7 +176,8 @@ class ConnectViewModel(
     }
 
     fun disconnect(error: String? = null) {
-        _state.update { it.copy(activeConnection = null, errorMessage = error) }
+        // The PC may have been paired over USB with the app already open.
+        _state.update { it.copy(activeConnection = null, errorMessage = error, pairedIds = pairing.pairedIds()) }
         updateDiscovery()
     }
 }

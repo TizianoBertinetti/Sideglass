@@ -89,9 +89,10 @@ class H264Decoder(
         }
     }
 
-    private fun buildCallback(): MediaCodec.Callback = object : MediaCodec.Callback() {
+    /** [discarded]: that attempt did not start, and its late callbacks must not touch the next one. */
+    private fun buildCallback(discarded: AtomicBoolean): MediaCodec.Callback = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-            if (!running.get()) return
+            if (!running.get() || discarded.get()) return
             availableInputs.offer(index)
         }
 
@@ -127,6 +128,7 @@ class H264Decoder(
         }
 
         override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+            if (discarded.get()) return
             if (running.get()) {
                 Log.w("TwinScreen", "MediaCodec async error: ${e.diagnosticInfo}")
             }
@@ -161,6 +163,7 @@ class H264Decoder(
             }.getOrDefault(false)
             for (attempt in DecoderOverrides.firstAttempt.coerceIn(0, 2)..2) {
                 var candidate: MediaCodec? = null
+                val discarded = AtomicBoolean(false)
                 try {
                     val format = MediaFormat.createVideoFormat(mimeType, width, height).apply {
                         setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
@@ -185,14 +188,18 @@ class H264Decoder(
                         }
                     }
                     candidate = MediaCodec.createByCodecName(info.name)
-                    candidate.setCallback(buildCallback(), codecHandler)
+                    candidate.setCallback(buildCallback(discarded), codecHandler)
                     candidate.configure(format, surface, null, 0)
                     candidate.start()
                     Log.i("TwinScreen", "MediaCodec started ($mimeType async): ${info.name} ${width}x$height attempt=$attempt")
                     return candidate to info.name
                 } catch (ex: Exception) {
                     Log.w("TwinScreen", "Codec ${info.name} attempt=$attempt failed: ${ex.message}")
+                    discarded.set(true)
                     runCatching { candidate?.release() }
+                    availableInputs.clear()
+                    failed.set(false)
+                    running.set(true)
                     lastError = ex
                 }
             }
@@ -231,9 +238,9 @@ class H264Decoder(
             return runCatching {
                 val caps = info.getCapabilitiesForType(mime).videoCapabilities
                 val maxW = caps.supportedWidths.upper
-                val maxH = caps.getSupportedHeightsFor(maxW).upper
-                val blocks = ((maxW + 15) / 16) * ((maxH + 15) / 16)
-                DecoderLimits(maxW, maxH, blocks, info.name)
+                // The height allowed at full width only measures the frame size: a portrait screen can be taller.
+                val blocks = ((maxW + 15) / 16) * ((caps.getSupportedHeightsFor(maxW).upper + 15) / 16)
+                DecoderLimits(maxW, caps.supportedHeights.upper, blocks, info.name)
             }.getOrDefault(DecoderLimits(0, 0, 0, info.name))
         }
     }

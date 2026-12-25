@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -79,6 +80,9 @@ fun DisplayScreen(
     modifier: Modifier = Modifier,
 ) {
     var surface by remember { mutableStateOf<Surface?>(null) }
+    // Android gives back the same Surface object after locking the tablet: the count tells it is a new one.
+    var surfaceCount by remember { mutableStateOf(0) }
+    val streamJob = remember { AtomicReference<Job?>(null) }
     var stats by remember { mutableStateOf(StreamStats()) }
     var showOverlay by remember { mutableStateOf(false) }
     var showHint by remember { mutableStateOf(true) }
@@ -91,7 +95,7 @@ fun DisplayScreen(
     val context = LocalContext.current
     val streamClient = remember {
         val store = PairingStore(context)
-        TwinScreenStreamClient(physicalScreenMm(context), { id -> store.key(id)?.also { hostKeyId.set(id) } })
+        TwinScreenStreamClient({ physicalScreenMm(context) }, { id -> store.key(id)?.also { hostKeyId.set(id) } })
     }
     val actionChannel = remember { Channel<Triple<Int, Int, Int>>(Channel.UNLIMITED) }
     val pendingMove = remember { AtomicReference<Pair<Int, Int>?>(null) }
@@ -177,7 +181,8 @@ fun DisplayScreen(
         return wifiHost != null
     }
 
-    LaunchedEffect(host, surface, cableOut) {
+    LaunchedEffect(host, surface, surfaceCount, cableOut) {
+        streamJob.set(coroutineContext[Job])
         val currentSurface = surface ?: return@LaunchedEffect
         if (cableOut) {
             if (!goToWifi()) onDisconnect("Se desconectó el cable y la PC no apareció por Wi-Fi")
@@ -372,6 +377,7 @@ fun DisplayScreen(
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
                                 surface = holder.surface
+                                surfaceCount++
                             }
 
                             override fun surfaceChanged(
@@ -384,6 +390,8 @@ fun DisplayScreen(
                             }
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                // Compose does not recompose in the background: without this the PC keeps sending video.
+                                streamJob.get()?.cancel()
                                 streamClient.releaseDecoderSync()
                                 surface = null
                             }
@@ -453,6 +461,8 @@ fun DisplayScreen(
                     .width(IntrinsicSize.Max)
                     .background(SgOverlay.panel, RoundedCornerShape(8.dp))
                     .border(1.dp, SgOverlay.border, RoundedCornerShape(8.dp))
+                    // A tap on the panel itself must not click on the Windows desktop behind it.
+                    .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } }
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
