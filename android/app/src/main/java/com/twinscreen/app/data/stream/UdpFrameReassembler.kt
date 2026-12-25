@@ -84,6 +84,7 @@ class UdpFrameReassembler(
     private var lastAccountedFrameId: Long = -1L
     private var fecRecoveredCount: Int = 0
     private var lostFrames: Int = 0
+    private var droppedOlderSlot: Boolean = false
 
     /** Send timestamp of the last accepted datagram (feeds [NetworkDelayEstimator]). */
     var lastSendTsUs: Int = 0
@@ -115,58 +116,96 @@ class UdpFrameReassembler(
         }
         val frameSize = frameSizeLong.toInt()
         val groupCount = (fragCount + FEC_GROUP_SIZE - 1) / FEC_GROUP_SIZE
-
-        if (isFecParity) {
-            if (indexField >= groupCount) return ReassemblyResult.Incomplete
-        } else {
-            if (indexField >= fragCount) return ReassemblyResult.Incomplete
-        }
-
-        // Ignore stale datagrams from already-completed or older evicted frames (modular 32-bit)
-        if (lastCompletedFrameId >= 0L && isOlderOrEqual(frameId, lastCompletedFrameId)) {
-            return ReassemblyResult.Incomplete
-        }
-
         val payloadLen = length - UDP_HEADER_SIZE
-        if (isFecParity) {
-            if (payloadLen != UDP_MAX_PAYLOAD) {
-                return ReassemblyResult.Incomplete
-            }
-        } else {
-            val offset = indexField * UDP_MAX_PAYLOAD
-            if (offset < 0 || offset + payloadLen > frameSize) {
-                return ReassemblyResult.Incomplete
-            }
-        }
 
-        var slot = slots.firstOrNull { it.frameId == frameId }
-        var droppedOlder = false
-
-        if (slot == null) {
-            val freeSlot = slots.firstOrNull { !it.isActive() }
-            if (freeSlot != null) {
-                slot = freeSlot
-                slot.start(frameId, fragCount, groupCount, frameSize, flags and FLAG_KEYFRAME)
-            } else {
-                // Evict the oldest active slot
-                val oldest = if (isOlderOrEqual(slots[0].frameId, slots[1].frameId)) slots[0] else slots[1]
-                if (isStrictlyOlder(frameId, oldest.frameId)) {
-                    return ReassemblyResult.Incomplete
-                }
-                if (oldest.receivedCount in 1 until oldest.fragCount) {
-                    droppedOlder = true
-                }
-                accountAbandoned(oldest.frameId)
-                slot = oldest
-                slot.start(frameId, fragCount, groupCount, frameSize, flags and FLAG_KEYFRAME)
-            }
-        } else if (fragCount != slot.fragCount || frameSize != slot.frameSize) {
+        if (!isValidDatagramPayload(isFecParity, frameId, indexField, fragCount, groupCount, frameSize, payloadLen)) {
             return ReassemblyResult.Incomplete
         }
+
+        val slot = acquireSlot(frameId, fragCount, groupCount, frameSize, flags and FLAG_KEYFRAME)
+            ?: return ReassemblyResult.Incomplete
 
         lastSendTsUs = readBe32Unsigned(packet, 16).toInt()
         lastPacketAccepted = true
 
+        storePayload(slot, packet, isFecParity, indexField, payloadLen)
+
+        if (slot.receivedCount == slot.fragCount) {
+            return completeSlot(slot)
+        }
+
+        return if (droppedOlderSlot) ReassemblyResult.FrameDropped else ReassemblyResult.Incomplete
+    }
+
+    private fun isValidDatagramPayload(
+        isFecParity: Boolean,
+        frameId: Long,
+        indexField: Int,
+        fragCount: Int,
+        groupCount: Int,
+        frameSize: Int,
+        payloadLen: Int,
+    ): Boolean {
+        if (isFecParity) {
+            if (indexField >= groupCount) return false
+        } else {
+            if (indexField >= fragCount) return false
+        }
+
+        // Ignore stale datagrams from already-completed or older evicted frames (modular 32-bit)
+        if (lastCompletedFrameId >= 0L && isOlderOrEqual(frameId, lastCompletedFrameId)) {
+            return false
+        }
+
+        if (isFecParity) {
+            if (payloadLen != UDP_MAX_PAYLOAD) return false
+        } else {
+            val offset = indexField * UDP_MAX_PAYLOAD
+            // Un fragmento recortado se daría por bueno con bytes del cuadro anterior en el resto
+            if (offset < 0 || payloadLen != minOf(UDP_MAX_PAYLOAD, frameSize - offset)) return false
+        }
+        return true
+    }
+
+    private fun acquireSlot(
+        frameId: Long,
+        fragCount: Int,
+        groupCount: Int,
+        frameSize: Int,
+        keyFlag: Int,
+    ): FrameSlot? {
+        droppedOlderSlot = false
+        val existing = slots.firstOrNull { it.frameId == frameId }
+        if (existing != null) {
+            return if (fragCount == existing.fragCount && frameSize == existing.frameSize) existing else null
+        }
+
+        val freeSlot = slots.firstOrNull { !it.isActive() }
+        if (freeSlot != null) {
+            freeSlot.start(frameId, fragCount, groupCount, frameSize, keyFlag)
+            return freeSlot
+        }
+
+        // Evict the oldest active slot
+        val oldest = if (isOlderOrEqual(slots[0].frameId, slots[1].frameId)) slots[0] else slots[1]
+        if (isStrictlyOlder(frameId, oldest.frameId)) {
+            return null
+        }
+        if (oldest.receivedCount in 1 until oldest.fragCount) {
+            droppedOlderSlot = true
+        }
+        accountAbandoned(oldest.frameId)
+        oldest.start(frameId, fragCount, groupCount, frameSize, keyFlag)
+        return oldest
+    }
+
+    private fun storePayload(
+        slot: FrameSlot,
+        packet: ByteArray,
+        isFecParity: Boolean,
+        indexField: Int,
+        payloadLen: Int,
+    ) {
         if (isFecParity) {
             if (!slot.receivedParity[indexField]) {
                 System.arraycopy(
@@ -188,37 +227,35 @@ class UdpFrameReassembler(
                 tryRecoverGroup(slot, indexField / FEC_GROUP_SIZE)
             }
         }
+    }
 
-        if (slot.receivedCount == slot.fragCount) {
-            val gap = if (lastCompletedFrameId >= 0L) {
-                ((slot.frameId.toInt() - lastCompletedFrameId.toInt()) - 1).coerceIn(0, 1000)
-            } else {
-                0
-            }
-            val completedId = slot.frameId
-            if (lastAccountedFrameId >= 0L) {
-                val missed = (completedId.toInt() - lastAccountedFrameId.toInt()) - 1
-                if (missed > 0) lostFrames += missed.coerceAtMost(1000)
-            }
-            if (lastAccountedFrameId < 0L || isStrictlyOlder(lastAccountedFrameId, completedId)) {
-                lastAccountedFrameId = completedId
-            }
-            val completedSize = slot.frameSize
-            val isKey = (slot.flags and FLAG_KEYFRAME) != 0
-            val outData = slot.buffer
-            lastCompletedFrameId = completedId
-            slot.reset()
-
-            // Drop any older incomplete slot behind the completed frame
-            for (other in slots) {
-                if (other.isActive() && isStrictlyOlder(other.frameId, completedId)) {
-                    other.reset()
-                }
-            }
-            return ReassemblyResult.Complete(outData, completedSize, isKey, hadGap = gap > 0)
+    private fun completeSlot(slot: FrameSlot): ReassemblyResult.Complete {
+        val gap = if (lastCompletedFrameId >= 0L) {
+            ((slot.frameId.toInt() - lastCompletedFrameId.toInt()) - 1).coerceIn(0, 1000)
+        } else {
+            0
         }
+        val completedId = slot.frameId
+        if (lastAccountedFrameId >= 0L) {
+            val missed = (completedId.toInt() - lastAccountedFrameId.toInt()) - 1
+            if (missed > 0) lostFrames += missed.coerceAtMost(1000)
+        }
+        if (lastAccountedFrameId < 0L || isStrictlyOlder(lastAccountedFrameId, completedId)) {
+            lastAccountedFrameId = completedId
+        }
+        val completedSize = slot.frameSize
+        val isKey = (slot.flags and FLAG_KEYFRAME) != 0
+        val outData = slot.buffer
+        lastCompletedFrameId = completedId
+        slot.reset()
 
-        return if (droppedOlder) ReassemblyResult.FrameDropped else ReassemblyResult.Incomplete
+        // Drop any older incomplete slot behind the completed frame
+        for (other in slots) {
+            if (other.isActive() && isStrictlyOlder(other.frameId, completedId)) {
+                other.reset()
+            }
+        }
+        return ReassemblyResult.Complete(outData, completedSize, isKey, hadGap = gap > 0)
     }
 
     fun hasIncompleteFrame(): Boolean = slots.any { it.isActive() && it.receivedCount > 0 }

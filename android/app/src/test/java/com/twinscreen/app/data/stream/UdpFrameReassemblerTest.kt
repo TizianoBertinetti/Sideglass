@@ -6,6 +6,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.random.Random
 
 class UdpFrameReassemblerTest {
 
@@ -117,7 +118,7 @@ class UdpFrameReassemblerTest {
     @Test
     fun `each invalid field is enough to reject a datagram`() {
         // Un datagrama válido con un solo campo roto por caso: ningún otro control lo puede tapar.
-        val payload = byteArrayOf(1, 2, 3)
+        val payload = ByteArray(UdpFrameReassembler.UDP_MAX_PAYLOAD) { 1 }
         val good = makeDatagram(1, 5, 8, 100_000, payload)
         val cases = mapOf(
             "magic" to good.copyOf().also { it[0] = 0 },
@@ -305,5 +306,45 @@ class UdpFrameReassemblerTest {
         val f11 = makeDatagram(11, 0, 1, p.size, p)
         assertTrue(reassembler.onDatagram(f11, f11.size) is UdpFrameReassembler.ReassemblyResult.Complete)
         assertEquals(0, reassembler.takeLostFrames())
+    }
+
+    @Test
+    fun `any frame survives shuffling, duplicates and one loss per group`() {
+        val max = UdpFrameReassembler.UDP_MAX_PAYLOAD
+        val group = UdpFrameReassembler.FEC_GROUP_SIZE
+        val random = Random(20261225)
+        val reassembler = UdpFrameReassembler()
+        repeat(400) { round ->
+            // Bordes de fragmento incluidos: ahí el último pedazo es completo o de un solo byte
+            val size = (random.nextInt(0, 3 * group) * max + listOf(1, max - 1, max, random.nextInt(1, max)).random(random))
+            val frame = random.nextBytes(size)
+            val pieces = (size + max - 1) / max
+            fun piece(i: Int) = frame.copyOfRange(i * max, minOf(size, (i + 1) * max))
+            val sent = ArrayList<ByteArray>()
+            for (first in 0 until pieces step group) {
+                val members = (first until minOf(first + group, pieces)).toList()
+                val parity = ByteArray(max)
+                members.forEach { i -> piece(i).forEachIndexed { at, b -> parity[at] = (parity[at].toInt() xor b.toInt()).toByte() } }
+                val lost = if (random.nextBoolean()) members.random(random) else -1
+                members.filter { it != lost }.forEach { sent += makeDatagram(round + 1, it, pieces, size, piece(it)) }
+                sent += makeDatagram(round + 1, first / group, pieces, size, parity, UdpFrameReassembler.FLAG_FEC_PARITY)
+            }
+            sent += sent.random(random)
+            val complete = sent.shuffled(random).map { reassembler.onDatagram(it, it.size) }
+                .filterIsInstance<UdpFrameReassembler.ReassemblyResult.Complete>()
+            assertEquals("tamaño $size", 1, complete.size)
+            assertArrayEquals("tamaño $size", frame, complete.single().data.copyOf(complete.single().size))
+        }
+    }
+
+    @Test
+    fun `a cut fragment is refused instead of leaving old bytes in the frame`() {
+        val max = UdpFrameReassembler.UDP_MAX_PAYLOAD
+        val reassembler = UdpFrameReassembler()
+        for ((index, length) in listOf(0 to max - 1, 1 to 49, 1 to 51)) {
+            val cut = makeDatagram(1, index, 2, max + 50, ByteArray(length))
+            assertEquals(UdpFrameReassembler.ReassemblyResult.Incomplete, reassembler.onDatagram(cut, cut.size))
+            assertTrue(!reassembler.lastPacketAccepted)
+        }
     }
 }

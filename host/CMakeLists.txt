@@ -35,6 +35,9 @@ set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
 add_executable(SideGlass WIN32
     src/main.cpp
     src/gui.cpp
+    src/gui_stage.cpp
+    src/gui_sections.cpp
+    src/gui_tour.cpp
     src/preview_capture.cpp
     src/host_server.cpp
     src/client_session.cpp
