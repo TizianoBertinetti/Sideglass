@@ -356,6 +356,54 @@ void test_qr() {
     CHECK(!qr::encode(std::string(400, 'a'))); // no entra: se informa, no se trunca
 }
 
+// Los bytes exactos que entiende la app de Android: si cambian acá, una tablet sin actualizar no conecta.
+void test_wire_format() {
+    const auto header = encode_header(PacketType::VideoFrame, 0x01020304, 0x03);
+    CHECK((header == std::array<uint8_t, 12>{'T', 'W', 'N', 'S', 2, 3, 0, 0, 1, 2, 3, 4}));
+    CHECK(encode_header(PacketType::Ping, 0)[5] == 0);
+    CHECK((encode_config({0x0102, 0x0304, 0x0506, 0x0708}) == std::array<uint8_t, 8>{1, 2, 3, 4, 5, 6, 7, 8}));
+    CHECK((encode_udp_header(9, 0x01020304, 0x0506, 0x0708, 0x090A0B0C, 0x0D0E0F10) ==
+           std::array<uint8_t, 20>{'T', 'W', 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}));
+    static_assert(kDefaultDiscoveryPort == 55100 && kDefaultStreamPort == 55101);
+
+    std::vector<uint8_t> bytes(16);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i + 1);
+    const auto first = [&](size_t n) { return std::span<const uint8_t>(bytes).first(n); };
+    const auto touch = decode_touch(first(8));
+    CHECK(touch.action == 1 && touch.x_norm == 0x0304 && touch.y_norm == 0x0506);
+    CHECK(decode_touch(first(7)).action == 0 && decode_touch(first(7)).x_norm == 0);
+    const auto fb = decode_feedback(first(10));
+    CHECK(fb.queue_delay_ms == 0x0102 && fb.lost_frames == 0x0304 && fb.recv_kbps == 0x05060708 && fb.rendered_frames == 0x090A);
+    const auto empty = decode_feedback(first(9));
+    CHECK(empty.lost_frames == 0 && empty.recv_kbps == 0 && empty.rendered_frames == 0);
+
+    // Cada versión de la app manda un saludo más largo; las viejas tienen que seguir entrando
+    const auto full = decode_client_hello(first(16));
+    CHECK(full.udp_port == 0x0102 && full.flags == 0x0304 && full.max_width == 0x0506 && full.max_height == 0x0708);
+    CHECK(full.max_blocks_per_frame == 0x090A0B0C && full.screen_w_mm == 0x0D0E && full.screen_h_mm == 0x0F10);
+    const auto older = decode_client_hello(first(12));
+    CHECK(older.max_blocks_per_frame == 0x090A0B0C && older.screen_w_mm == 0 && older.screen_h_mm == 0);
+    const auto oldest = decode_client_hello(first(4));
+    CHECK(oldest.udp_port == 0x0102 && oldest.max_width == 0 && decode_client_hello(first(3)).udp_port == 0);
+
+    const auto record = [](uint32_t announced, size_t real) {
+        const auto h = encode_header(PacketType::Touch, announced);
+        std::vector<uint8_t> out(h.begin(), h.end());
+        out.resize(h.size() + real, 7);
+        return out;
+    };
+    PacketView view;
+    for (const uint32_t n : {0u, 1u, 0x0203u, 0x012345u}) {
+        const auto r = record(n, n);
+        CHECK(parse_packet(r, view) && view.type == PacketType::Touch && view.payload.size() == n);
+    }
+    for (const uint32_t n : {1u, 0x0100u, 0x010000u, 0x01000000u}) CHECK(!parse_packet(record(n, 0), view));
+    auto wrong = record(0, 0);
+    CHECK(!parse_packet(std::span<const uint8_t>(wrong).first(11), view));
+    wrong[3] = 'X';
+    CHECK(!parse_packet(wrong, view));
+}
+
 void test_config_flags_and_versions() {
     CHECK(config_flags(false, false) == 0);
     CHECK(config_flags(true, false) == kConfigFlagIntraRefresh);
@@ -368,6 +416,15 @@ void test_config_flags_and_versions() {
     CHECK(!newer_release(R"([{"tag_name":"v0.5.0"}])", "0.5.0"));
     CHECK(!newer_release(R"({"message":"Not Found"})", "0.5.0"));
     CHECK(!newer_release("", "0.5.0"));
+    CHECK(parse_version("V1.2.3.4") == (std::array<int, 3>{1, 2, 3}));
+    CHECK(parse_version("9.10-beta.7") == (std::array<int, 3>{9, 10, 0}));
+    CHECK(parse_version("1.") == (std::array<int, 3>{1, 0, 0}));
+    CHECK(!parse_version("v"));
+    CHECK(!parse_version(":1")); // ':' y '/' son los vecinos de los dígitos
+    CHECK(!parse_version("/1"));
+    CHECK(newer_release(R"([{"tag_name":null},{"tag_name":"v0.6.2"}])", "0.6.1") == "0.6.2");
+    CHECK(!newer_release(R"([{"tag_name":)", "0.5.0")); // respuesta cortada
+    CHECK(!newer_release(R"([{"tag_name":"v0.6)", "0.5.0"));
 }
 
 void test_vdd_merge() {
@@ -397,6 +454,13 @@ void test_vdd_merge() {
         auto changed = *merged;
         changed.replace(changed.find("<width>1728</width>"), 19, "<width>1600</width>");
         CHECK(!remove_added_resolutions(changed, ours, theirs));
+        // Otro programa reformateó el archivo: se va la línea entera y nada más, con cualquier fin de línea.
+        const std::string block = "<resolution><width>1728</width><height>1080</height></resolution>";
+        for (const std::string eol : {"\n", "\r\n"}) {
+            const std::string head = "<vdd_settings>" + eol + "<resolutions>" + eol;
+            const std::string tail = "</resolutions>" + eol + "</vdd_settings>";
+            CHECK(remove_added_resolutions(head + "\t  " + block + eol + tail, ours, theirs) == head + tail);
+        }
     }
     CHECK(!merge_vdd_settings("<otra cosa/>", ours));
 }
@@ -427,10 +491,26 @@ void test_recommended_mode() {
     CHECK(recommended_mode(modes, tablet, 237, 148) == 2); // pantalla 16:10
     CHECK(recommended_mode(modes, tablet, 0, 0) == 1);     // forma desconocida: el más grande
     CHECK(recommended_mode({{3840, 2160}}, tablet, 0, 0) == -1);
+    CHECK(recommended_mode({{1280, 800}, {1728, 1080}}, tablet, 237, 148) == 1); // misma forma: el más grande
+    CHECK(recommended_mode({{1920, 1080}, {1280, 800}}, tablet, 237, 148) == 1); // la forma pesa más que el tamaño
+    CHECK(recommended_mode({{1280, 800}, {1920, 1080}}, tablet, 237, 148) == 0);
+    CHECK(recommended_mode({{1920, 1080}, {1280, 800}}, tablet, 237, 0) == 0); // media medida no dice la forma
+    CHECK(!fits_decoder(1920, 1200, tablet) && fits_decoder(1920, 1080, tablet));
 }
 
 void test_fit_stream_size() {
     CHECK(fit_stream_size(0, 0, {}).width == 64);
+    CHECK(fit_stream_size(0, 1080, {}).width == 64 && fit_stream_size(1920, 0, {}).height == 64);
+    CHECK(fit_stream_size(64, 64, {}).width == 64 && fit_stream_size(64, 64, {}).height == 64);
+    ClientHello impossible;
+    impossible.max_blocks_per_frame = 1; // un límite que nada cumple: la mitad, no cero
+    CHECK(fit_stream_size(1920, 1200, impossible).width == 960 && fit_stream_size(1920, 1200, impossible).height == 600);
+    ClientHello narrow;
+    narrow.max_width = 1280;
+    CHECK(fit_stream_size(1920, 1200, narrow).width == 1280 && fit_stream_size(1920, 1200, narrow).height == 800);
+    ClientHello low;
+    low.max_height = 600;
+    CHECK(fit_stream_size(1920, 1200, low).width == 960 && fit_stream_size(1920, 1200, low).height == 600);
     ClientHello hello;
     auto fit = fit_stream_size(1920, 1200, hello);
     CHECK(fit.width == 1920 && fit.height == 1200);
@@ -838,6 +918,19 @@ void test_starts_picture() {
     CHECK(!starts_picture({}, false));
     const std::vector<uint8_t> cut{0, 0, 1};
     CHECK(!starts_picture(cut, false));
+    // Lo justo: código de 3 bytes al principio y el encabezado como último byte
+    const auto raw = [](std::initializer_list<uint8_t> bytes, bool hevc) {
+        const std::vector<uint8_t> v(bytes);
+        return starts_picture(v, hevc);
+    };
+    CHECK(raw({0, 0, 1, 0x65}, false));
+    CHECK(raw({0, 0, 1, 0x26}, true));
+    CHECK(!raw({0, 5, 1, 0x65}, false)); // no son códigos de inicio
+    CHECK(!raw({5, 0, 1, 0x65}, false));
+    CHECK(!raw({0, 0, 2, 0x65}, false));
+    CHECK(!raw({0, 0, 1, 0x44, 0, 0, 1, 0x65}, false)); // la partición 4 también es imagen
+    CHECK(!raw({0, 0, 1, 0x3E, 0, 0, 1, 0x26}, true));  // 31: el último tipo de imagen en HEVC
+    CHECK(raw({0, 0, 1, 0x42, 0, 0, 1, 0x26}, true));   // 33: encabezado
 }
 
 void test_udp_pacer() {
@@ -982,6 +1075,7 @@ int main(int argc, char* argv[]) {
     test_handshake_to_drop();
     test_pairing_code_and_key_file();
     test_qr();
+    test_wire_format();
     test_config_flags_and_versions();
     test_vdd_merge();
     test_network_warning();
