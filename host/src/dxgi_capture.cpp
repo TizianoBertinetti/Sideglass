@@ -73,136 +73,155 @@ bool compile_shader(
     return true;
 }
 
+struct CursorShape {
+    int width = 0;
+    int height = 0;
+    int hot_x = 0;
+    int hot_y = 0;
+};
+
+CursorShape cursor_shape(HCURSOR cursor) {
+    CursorShape shape{GetSystemMetrics(SM_CXCURSOR), GetSystemMetrics(SM_CYCURSOR)};
+    ICONINFO info{};
+    if (!GetIconInfo(cursor, &info)) return shape;
+    shape.hot_x = static_cast<int>(info.xHotspot);
+    shape.hot_y = static_cast<int>(info.yHotspot);
+    BITMAP bm{};
+    if (info.hbmColor && GetObjectW(info.hbmColor, sizeof(bm), &bm)) {
+        shape.width = bm.bmWidth;
+        shape.height = bm.bmHeight;
+    } else if (info.hbmMask && GetObjectW(info.hbmMask, sizeof(bm), &bm)) {
+        shape.width = bm.bmWidth;
+        shape.height = std::max<int>(1, bm.bmHeight / 2); // the two masks, one above the other
+    }
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    return shape;
+}
+
+// The cursor as Windows draws it over a plain background. Empty if it could not be drawn.
+std::vector<uint8_t> draw_cursor_over(HCURSOR cursor, int w, int h, uint8_t background) {
+    std::vector<uint8_t> pixels;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    HDC dc = CreateCompatibleDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib && bits) {
+        const size_t size = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        std::memset(bits, background, size);
+        HGDIOBJ old = SelectObject(dc, dib);
+        DrawIconEx(dc, 0, 0, cursor, w, h, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        const auto* px = static_cast<const uint8_t*>(bits);
+        pixels.assign(px, px + size);
+        SelectObject(dc, old);
+    }
+    if (dib) DeleteObject(dib);
+    DeleteDC(dc);
+    return pixels;
+}
+
+// Windows does not say how transparent each pixel is: it comes out of how much it changes from black to white.
+std::vector<uint8_t> draw_cursor(HCURSOR cursor, int w, int h) {
+    if (w <= 0 || h <= 0) return {};
+    std::vector<uint8_t> bgra = draw_cursor_over(cursor, w, h, 0x00);
+    const std::vector<uint8_t> white = draw_cursor_over(cursor, w, h, 0xFF);
+    if (bgra.size() != white.size()) return {};
+    for (size_t o = 0; o + 3 < bgra.size(); o += 4) {
+        const int b = white[o] - bgra[o];
+        const int g = white[o + 1] - bgra[o + 1];
+        const int r = white[o + 2] - bgra[o + 2];
+        if (b < 0 || g < 0 || r < 0) {
+            // It inverts what is below (the text cursor): a dark one is seen over white pages.
+            bgra[o] = bgra[o + 1] = bgra[o + 2] = 24;
+            bgra[o + 3] = 255;
+        } else {
+            bgra[o + 3] = static_cast<uint8_t>(255 - std::clamp((b + g + r) / 3, 0, 255));
+        }
+    }
+    return bgra;
+}
+
 } // namespace
 
 bool DxgiCapture::init(int output_index, std::string& error_out) {
+    const auto adapter = find_output(output_index, error_out);
+    return adapter && create_device(adapter.Get(), error_out) && create_textures(error_out) &&
+           init_cursor_pipeline(error_out) && create_duplication(error_out);
+}
+
+// Keeps the output to capture and returns the graphics card it hangs from.
+Microsoft::WRL::ComPtr<IDXGIAdapter1> DxgiCapture::find_output(int output_index, std::string& error_out) {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
     if (FAILED(hr)) {
         error_out = std::format("CreateDXGIFactory1 failed (0x{:08X})", static_cast<uint32_t>(hr));
-        return false;
+        return nullptr;
     }
-
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> target_adapter;
-    Microsoft::WRL::ComPtr<IDXGIOutput> target_output;
-    int current_idx = 0;
-
-    for (UINT a = 0;; ++a) {
-        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND) {
-            break;
-        }
-        for (UINT o = 0;; ++o) {
-            Microsoft::WRL::ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) {
-                break;
-            }
+    int index = 0;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
             DXGI_OUTPUT_DESC desc{};
-            if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop) {
-                continue;
-            }
-            if (current_idx == output_index) {
-                target_adapter = adapter;
-                target_output = output;
-                origin_x_ = desc.DesktopCoordinates.left;
-                origin_y_ = desc.DesktopCoordinates.top;
-                width_ = static_cast<uint16_t>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
-                height_ = static_cast<uint16_t>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
-                break;
-            }
-            ++current_idx;
+            if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop || index++ != output_index) continue;
+            const RECT& area = desc.DesktopCoordinates;
+            origin_x_ = area.left;
+            origin_y_ = area.top;
+            width_ = static_cast<uint16_t>(area.right - area.left);
+            height_ = static_cast<uint16_t>(area.bottom - area.top);
+            hr = output.As(&output1_);
+            if (SUCCEEDED(hr)) return adapter;
+            error_out = std::format("QueryInterface IDXGIOutput1 failed (0x{:08X})", static_cast<uint32_t>(hr));
+            return nullptr;
         }
-        if (target_output) break;
     }
+    error_out = std::format("DXGI output index {} not found", output_index);
+    return nullptr;
+}
 
-    if (!target_output) {
-        error_out = std::format("DXGI output index {} not found", output_index);
-        return false;
-    }
-
-    hr = target_output.As(&output1_);
-    if (FAILED(hr)) {
-        error_out = std::format("QueryInterface IDXGIOutput1 failed (0x{:08X})", static_cast<uint32_t>(hr));
-        return false;
-    }
-
+bool DxgiCapture::create_device(IDXGIAdapter1* adapter, std::string& error_out) {
     const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-    };
-    D3D_FEATURE_LEVEL chosen_level = D3D_FEATURE_LEVEL_11_0;
-
-    hr = D3D11CreateDevice(
-        target_adapter.Get(),
-        D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr,
-        flags,
-        levels,
-        static_cast<UINT>(std::size(levels)),
-        D3D11_SDK_VERSION,
-        &device_,
-        &chosen_level,
-        &context_
-    );
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    const HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels,
+                                         static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION, &device_, nullptr, &context_);
     if (FAILED(hr)) {
         error_out = std::format("D3D11CreateDevice failed (0x{:08X})", static_cast<uint32_t>(hr));
         return false;
     }
-
     // Required when sharing ID3D11Device with Media Foundation hardware MFT and converter thread
-    if (SUCCEEDED(device_.As(&multithread_))) {
-        multithread_->SetMultithreadProtected(TRUE);
-    }
-
+    if (SUCCEEDED(device_.As(&multithread_))) multithread_->SetMultithreadProtected(TRUE);
     raise_gpu_priority();
+    return true;
+}
 
-    // Clean desktop texture (without cursor, prevents cursor trails when desktop is static)
-    D3D11_TEXTURE2D_DESC raw_desc{};
-    raw_desc.Width = width_;
-    raw_desc.Height = height_;
-    raw_desc.MipLevels = 1;
-    raw_desc.ArraySize = 1;
-    raw_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    raw_desc.SampleDesc.Count = 1;
-    raw_desc.Usage = D3D11_USAGE_DEFAULT;
-    raw_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+bool DxgiCapture::create_textures(std::string& error_out) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    hr = device_->CreateTexture2D(&raw_desc, nullptr, &raw_desktop_tex_);
-    if (FAILED(hr)) {
-        error_out = std::format("CreateTexture2D (raw BGRA) failed (0x{:08X})", static_cast<uint32_t>(hr));
-        return false;
+    // The desktop without the cursor, so it leaves no trail when nothing else moves.
+    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &raw_desktop_tex_);
+    // The frames to send, with the cursor drawn by the GPU.
+    desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+    for (int i = 0; i < kFrameSlots && SUCCEEDED(hr); ++i) {
+        hr = device_->CreateTexture2D(&desc, nullptr, &frame_tex_[i]);
+        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(frame_tex_[i].Get(), nullptr, &frame_rtv_[i]);
     }
-
-    // Pure GPU render target texture (no GDI sync overhead)
-    D3D11_TEXTURE2D_DESC tex_desc{};
-    tex_desc.Width = width_;
-    tex_desc.Height = height_;
-    tex_desc.MipLevels = 1;
-    tex_desc.ArraySize = 1;
-    tex_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    tex_desc.SampleDesc.Count = 1;
-    tex_desc.Usage = D3D11_USAGE_DEFAULT;
-    tex_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-
-    for (int i = 0; i < kFrameSlots; ++i) {
-        hr = device_->CreateTexture2D(&tex_desc, nullptr, &frame_tex_[i]);
-        if (FAILED(hr)) {
-            error_out = std::format("CreateTexture2D (frame BGRA #{}) failed (0x{:08X})", i, static_cast<uint32_t>(hr));
-            return false;
-        }
-        hr = device_->CreateRenderTargetView(frame_tex_[i].Get(), nullptr, &frame_rtv_[i]);
-        if (FAILED(hr)) {
-            error_out = std::format("CreateRenderTargetView (frame #{}) failed (0x{:08X})", i, static_cast<uint32_t>(hr));
-            return false;
-        }
-    }
-
-    if (!init_cursor_pipeline(error_out)) {
-        return false;
-    }
-
-    return create_duplication(error_out);
+    if (FAILED(hr)) error_out = std::format("Creating the capture textures failed (0x{:08X})", static_cast<uint32_t>(hr));
+    return SUCCEEDED(hr);
 }
 
 bool DxgiCapture::init_cursor_pipeline(std::string& error_out) {
@@ -332,95 +351,15 @@ void DxgiCapture::upload_cursor_texture(HCURSOR cursor) {
     cursor_h_ = 0;
     if (!cursor) return;
 
-    cached_hot_x_ = 0;
-    cached_hot_y_ = 0;
-    ICONINFO ii{};
-    int w = GetSystemMetrics(SM_CXCURSOR);
-    int h = GetSystemMetrics(SM_CYCURSOR);
-    if (GetIconInfo(cursor, &ii)) {
-        cached_hot_x_ = static_cast<int>(ii.xHotspot);
-        cached_hot_y_ = static_cast<int>(ii.yHotspot);
-        BITMAP bm{};
-        if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
-            w = bm.bmWidth;
-            h = bm.bmHeight;
-        } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
-            w = bm.bmWidth;
-            h = std::max<int>(1, bm.bmHeight / 2);
-        }
-        if (ii.hbmColor) DeleteObject(ii.hbmColor);
-        if (ii.hbmMask) DeleteObject(ii.hbmMask);
-    }
-    if (w <= 0 || h <= 0) return;
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    HDC screen_dc = GetDC(nullptr);
-    HDC mem_dc = CreateCompatibleDC(screen_dc);
-    void* bits_black = nullptr;
-    void* bits_white = nullptr;
-    HBITMAP dib_black = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits_black, nullptr, 0);
-    HBITMAP dib_white = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits_white, nullptr, 0);
-
-    if (!dib_black || !dib_white || !bits_black || !bits_white) {
-        if (dib_black) DeleteObject(dib_black);
-        if (dib_white) DeleteObject(dib_white);
-        DeleteDC(mem_dc);
-        ReleaseDC(nullptr, screen_dc);
-        return;
-    }
-
-    const size_t px_count = static_cast<size_t>(w) * static_cast<size_t>(h);
-    std::memset(bits_black, 0x00, px_count * 4);
-    HGDIOBJ old = SelectObject(mem_dc, dib_black);
-    DrawIconEx(mem_dc, 0, 0, cursor, w, h, 0, nullptr, DI_NORMAL);
-
-    std::memset(bits_white, 0xFF, px_count * 4);
-    SelectObject(mem_dc, dib_white);
-    DrawIconEx(mem_dc, 0, 0, cursor, w, h, 0, nullptr, DI_NORMAL);
-
-    SelectObject(mem_dc, old);
-
-    // Recover exact premultiplied alpha from black vs white background pass
-    std::vector<uint8_t> bgra(px_count * 4);
-    const auto* pb = static_cast<const uint8_t*>(bits_black);
-    const auto* pw = static_cast<const uint8_t*>(bits_white);
-    for (size_t i = 0; i < px_count; ++i) {
-        const size_t o = i * 4;
-        const int diff_b = static_cast<int>(pw[o + 0]) - static_cast<int>(pb[o + 0]);
-        const int diff_g = static_cast<int>(pw[o + 1]) - static_cast<int>(pb[o + 1]);
-        const int diff_r = static_cast<int>(pw[o + 2]) - static_cast<int>(pb[o + 2]);
-        const int diff = std::clamp((diff_b + diff_g + diff_r) / 3, 0, 255);
-        const uint8_t alpha = static_cast<uint8_t>(255 - diff);
-
-        // If monochrome XOR inverted white & black (diff < 0), draw dark high-contrast edge so I-beam stays visible on white backgrounds
-        if (diff_b < 0 || diff_g < 0 || diff_r < 0) {
-            bgra[o + 0] = 24;
-            bgra[o + 1] = 24;
-            bgra[o + 2] = 24;
-            bgra[o + 3] = 255;
-        } else {
-            bgra[o + 0] = pb[o + 0];
-            bgra[o + 1] = pb[o + 1];
-            bgra[o + 2] = pb[o + 2];
-            bgra[o + 3] = alpha;
-        }
-    }
-
-    DeleteObject(dib_black);
-    DeleteObject(dib_white);
-    DeleteDC(mem_dc);
-    ReleaseDC(nullptr, screen_dc);
+    const CursorShape shape = cursor_shape(cursor);
+    cached_hot_x_ = shape.hot_x;
+    cached_hot_y_ = shape.hot_y;
+    const std::vector<uint8_t> bgra = draw_cursor(cursor, shape.width, shape.height);
+    if (bgra.empty()) return;
 
     D3D11_TEXTURE2D_DESC td{};
-    td.Width = static_cast<UINT>(w);
-    td.Height = static_cast<UINT>(h);
+    td.Width = static_cast<UINT>(shape.width);
+    td.Height = static_cast<UINT>(shape.height);
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -430,12 +369,12 @@ void DxgiCapture::upload_cursor_texture(HCURSOR cursor) {
 
     D3D11_SUBRESOURCE_DATA init_data{};
     init_data.pSysMem = bgra.data();
-    init_data.SysMemPitch = static_cast<UINT>(w * 4);
+    init_data.SysMemPitch = static_cast<UINT>(shape.width * 4);
 
     if (SUCCEEDED(device_->CreateTexture2D(&td, &init_data, &cursor_tex_)) &&
         SUCCEEDED(device_->CreateShaderResourceView(cursor_tex_.Get(), nullptr, &cursor_srv_))) {
-        cursor_w_ = w;
-        cursor_h_ = h;
+        cursor_w_ = shape.width;
+        cursor_h_ = shape.height;
     }
 }
 

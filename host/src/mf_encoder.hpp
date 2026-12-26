@@ -1,5 +1,6 @@
 #pragma once
 
+#include "precise_wait.hpp"
 #include "video_encoder.hpp"
 
 #include <d3d11.h>
@@ -34,12 +35,22 @@ public:
     bool set_bitrate(uint32_t bps) override;
 
 private:
-    bool configure_mft(ID3D11Device* d3d11_device, const EncoderConfig& cfg, std::string& error_out);
+    bool try_encoder(IMFActivate* candidate, ID3D11Device* d3d11_device);
+    bool configure_mft(ID3D11Device* d3d11_device, std::string& error_out);
+    bool share_device(ID3D11Device* d3d11_device, std::string& error_out);
+    void set_low_latency();
+    bool set_types(std::string& error_out);
+    bool start_streaming(std::string& error_out);
+    bool prepare_output();
+    HRESULT process_output(Microsoft::WRL::ComPtr<IMFSample>& sample);
     bool drain_one_output(std::vector<uint8_t>& out_access_unit, bool& is_keyframe);
 
     Microsoft::WRL::ComPtr<IMFTransform> mft_;
     Microsoft::WRL::ComPtr<IMFMediaEventGenerator> event_gen_;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
+    Microsoft::WRL::ComPtr<IMFSample> output_sample_; // unused when the encoder brings its own
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> output_buffer_;
+    PreciseWait wait_;
 
     void request_keyframe();
     bool wait_event(MediaEventType& type, int timeout_ms);

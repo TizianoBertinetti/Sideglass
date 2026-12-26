@@ -41,6 +41,9 @@ public:
     [[nodiscard]] uint16_t height() const noexcept { return height_; }
 
 private:
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> find_output(int output_index, std::string& error_out);
+    bool create_device(IDXGIAdapter1* adapter, std::string& error_out);
+    bool create_textures(std::string& error_out);
     int pick_back_slot() const noexcept;
     void sync_raw();
     bool create_duplication(std::string& error_out);

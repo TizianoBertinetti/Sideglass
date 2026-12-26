@@ -3,6 +3,7 @@
 //   sideglass_tests --write-vectors  regenera protocol/vectors.txt (compartido con Kotlin)
 //   sideglass_tests --interop        acepta una conexión en 127.0.0.1 para el test de Kotlin
 //   sideglass_tests --bench          costo del cifrado por cuadro a 50 Mbps y 90 fps
+#include "annexb.hpp"
 #include "frame_scheduler.hpp"
 #include "host_server.hpp"
 #include "logic.hpp"
@@ -821,6 +822,24 @@ void test_buffer_pool() {
     CHECK(again.data() == data && again.empty());
 }
 
+void test_starts_picture() {
+    const auto frame = [](std::initializer_list<uint8_t> headers) {
+        std::vector<uint8_t> out;
+        for (const uint8_t h : headers) out.insert(out.end(), {0, 0, 0, 1, h, 0x42, 0x42});
+        return out;
+    };
+    CHECK(starts_picture(frame({0x09, 0x67, 0x68, 0x65}), false)); // aud, sps, pps, idr
+    CHECK(starts_picture(frame({0x09, 0x65}), false));
+    CHECK(!starts_picture(frame({0x09, 0x41}), false));
+    CHECK(!starts_picture(frame({0x41, 0x65}), false)); // the first slice decides
+    CHECK(starts_picture(frame({0x46, 0x40, 0x42, 0x44, 0x28}), true));
+    CHECK(starts_picture(frame({0x26}), true));
+    CHECK(!starts_picture(frame({0x46, 0x02}), true));
+    CHECK(!starts_picture({}, false));
+    const std::vector<uint8_t> cut{0, 0, 1};
+    CHECK(!starts_picture(cut, false));
+}
+
 void test_udp_pacer() {
     using namespace std::chrono;
     UdpPacer pacer;
@@ -981,6 +1000,7 @@ int main(int argc, char* argv[]) {
     test_send_stats();
     test_buffer_pool();
     test_udp_pacer();
+    test_starts_picture();
     test_key_frame_due();
     test_touch_position();
     if (g_failures == 0) std::cout << "OK\n";

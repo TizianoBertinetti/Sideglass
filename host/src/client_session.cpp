@@ -47,17 +47,6 @@ void set_option(SOCKET s, int level, int name, T value) {
     setsockopt(s, level, name, reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-// Waits for data in short slices, so stop() is not blocked: 1 = readable, 0 = timed out, -1 = error.
-int wait_readable(SOCKET s, milliseconds slice) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(s, &rfds);
-    timeval tv{};
-    tv.tv_usec = static_cast<long>(std::chrono::microseconds(slice).count());
-    const int sel = select(0, &rfds, nullptr, nullptr, &tv);
-    return sel > 0 ? 1 : sel;
-}
-
 bool network_down(int wsa_error) {
     return wsa_error == WSAENETUNREACH || wsa_error == WSAENETDOWN || wsa_error == WSAEHOSTUNREACH;
 }
@@ -378,7 +367,7 @@ void ClientSession::sender_loop() {
 
 bool ClientSession::send_video_udp(const OutgoingPacket& pkt) {
     // Send at 2.2x the current video bitrate (clamped down to 2.5 Mbps so ABR cuts work):
-    // pace every 2 datagrams to halve high-priority spin-wait overhead.
+    // pace every 2 datagrams, so the timer wakes half as often.
     pacer_.set_rate_bps(std::clamp(rate_->bitrate() * 2.2, 2.5e6, 60e6));
     size_t unpaced_bytes = 0;
     const auto pace = [&](size_t len, bool flush) {

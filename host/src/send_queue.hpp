@@ -1,6 +1,7 @@
 // Lo que pasa entre codificar un cuadro y mandarlo: la cola, los buffers reutilizados y el ritmo por Wi-Fi.
 #pragma once
 
+#include "precise_wait.hpp"
 #include "protocol.hpp"
 
 #include <windows.h>
@@ -157,47 +158,23 @@ class UdpPacer {
 public:
     using Clock = std::chrono::steady_clock;
 
-    UdpPacer() {
-        timer_ = CreateWaitableTimerExW(
-            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    }
-    ~UdpPacer() {
-        if (timer_) CloseHandle(timer_);
-    }
-    UdpPacer(const UdpPacer&) = delete;
-    UdpPacer& operator=(const UdpPacer&) = delete;
-
     void set_rate_bps(double bps) { bytes_per_us_ = bps / 8.0 / 1e6; }
 
+    // Sleeps, never spins: what a wake-up is late is made up by the next sends, because next_ is absolute.
     void wait_and_account(size_t bytes) {
         const auto now = Clock::now();
         if (next_ < now - std::chrono::milliseconds(2)) {
             next_ = now; // idle gap: do not "save up" credit for a later burst
         }
-        while (Clock::now() < next_) {
-            const auto left = next_ - Clock::now();
-            if (timer_ && left > std::chrono::microseconds(300)) {
-                const int64_t wait_100ns =
-                    -std::chrono::duration_cast<std::chrono::nanoseconds>(left - std::chrono::microseconds(150)).count() / 100;
-                if (wait_100ns < 0) {
-                    LARGE_INTEGER due{};
-                    due.QuadPart = wait_100ns;
-                    SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
-                    WaitForSingleObject(timer_, 5);
-                    continue;
-                }
-            }
-            if (left > std::chrono::microseconds(1500)) {
-                std::this_thread::sleep_for(std::chrono::microseconds(500));
-            } else {
-                std::this_thread::yield();
-            }
+        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(next_ - now);
+        if (left > std::chrono::microseconds(200)) {
+            wait_.sleep(left);
         }
         next_ += std::chrono::nanoseconds(static_cast<int64_t>(bytes / bytes_per_us_ * 1000.0));
     }
 
 private:
-    HANDLE timer_ = nullptr;
+    PreciseWait wait_;
     double bytes_per_us_ = 40e6 / 8.0 / 1e6;
     Clock::time_point next_{};
 };

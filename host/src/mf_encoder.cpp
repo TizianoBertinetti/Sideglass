@@ -1,5 +1,7 @@
 #include "mf_encoder.hpp"
 
+#include "annexb.hpp"
+
 #include <codecapi.h>
 #include <mferror.h>
 #include <propvarutil.h>
@@ -84,75 +86,52 @@ bool MfH264Encoder::init(ID3D11Device* d3d11_device, const EncoderConfig& cfg, s
     out_info.guidMajorType = MFMediaType_Video;
     out_info.guidSubtype = is_hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
 
-    // Try Hardware H.264 MFT first (AMD VCN / Intel QSV / NVIDIA NVENC), then Software MFT fallback
-    const UINT32 flag_sets[] = {
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-    };
-
-    for (const UINT32 enum_flags : flag_sets) {
-        IMFActivate** activates = nullptr;
+    // The graphics card first (AMD VCN / Intel QSV / NVIDIA NVENC); then the one that runs on the CPU.
+    for (const UINT32 kind : {MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SYNCMFT}) {
+        IMFActivate** found = nullptr;
         UINT32 count = 0;
-        hr = MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            enum_flags,
-            nullptr,
-            &out_info,
-            &activates,
-            &count
-        );
-        if (FAILED(hr) || count == 0) {
-            continue;
+        hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, kind | MFT_ENUM_FLAG_SORTANDFILTER, nullptr, &out_info, &found, &count);
+        if (FAILED(hr)) continue;
+        std::vector<Microsoft::WRL::ComPtr<IMFActivate>> candidates(count);
+        for (UINT32 i = 0; i < count; ++i) candidates[i].Attach(found[i]);
+        CoTaskMemFree(found);
+        for (const auto& candidate : candidates) {
+            if (try_encoder(candidate.Get(), d3d11_device)) return true;
         }
-
-        for (UINT32 i = 0; i < count; ++i) {
-            wchar_t* friendly = nullptr;
-            UINT32 friendly_len = 0;
-            std::string name = "MF H.264 Encoder";
-            if (SUCCEEDED(activates[i]->GetAllocatedString(
-                    MFT_FRIENDLY_NAME_Attribute, &friendly, &friendly_len))) {
-                name = wide_to_utf8(friendly);
-                CoTaskMemFree(friendly);
-            }
-
-            mft_.Reset();
-            event_gen_.Reset();
-            dxgi_manager_.Reset();
-            is_async_ = false;
-            pending_need_input_ = false;
-
-            hr = activates[i]->ActivateObject(IID_PPV_ARGS(&mft_));
-            if (SUCCEEDED(hr)) {
-                encoder_name_ = name;
-                std::string cfg_err;
-                if (configure_mft(d3d11_device, cfg, cfg_err)) {
-                    for (UINT32 j = 0; j < count; ++j) activates[j]->Release();
-                    CoTaskMemFree(activates);
-                    std::cout << std::format(
-                        "[encoder] Media Foundation ready: {} (async={}, {}x{} @ {}fps, {} Mbps)\n",
-                        encoder_name_, is_async_ ? "yes" : "no",
-                        cfg_.width, cfg_.height, cfg_.fps,
-                        cfg_.bitrate_bps / 1'000'000.0
-                    );
-                    return true;
-                }
-                std::cerr << std::format("[encoder] Skipping '{}' ({})\n", name, cfg_err);
-                event_gen_.Reset();
-                mft_.Reset();
-                dxgi_manager_.Reset();
-                activates[i]->ShutdownObject();
-            }
-        }
-
-        for (UINT32 j = 0; j < count; ++j) activates[j]->Release();
-        CoTaskMemFree(activates);
     }
 
     error_out = "No compatible Media Foundation H.264 encoder MFT could be initialized";
     return false;
 }
 
-bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, const EncoderConfig& cfg, std::string& error_out) {
+bool MfH264Encoder::try_encoder(IMFActivate* candidate, ID3D11Device* d3d11_device) {
+    encoder_name_ = "MF H.264 Encoder";
+    wchar_t* friendly = nullptr;
+    UINT32 friendly_len = 0;
+    if (SUCCEEDED(candidate->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendly, &friendly_len))) {
+        encoder_name_ = wide_to_utf8(friendly);
+        CoTaskMemFree(friendly);
+    }
+    is_async_ = false;
+    pending_need_input_ = false;
+    if (FAILED(candidate->ActivateObject(IID_PPV_ARGS(&mft_)))) return false;
+
+    std::string error;
+    if (configure_mft(d3d11_device, error)) {
+        std::cout << std::format(
+            "[encoder] Media Foundation ready: {} (async={}, {}x{} @ {}fps, {} Mbps)\n",
+            encoder_name_, is_async_ ? "yes" : "no", cfg_.width, cfg_.height, cfg_.fps, cfg_.bitrate_bps / 1'000'000.0);
+        return true;
+    }
+    std::cerr << std::format("[encoder] Skipping '{}' ({})\n", encoder_name_, error);
+    event_gen_.Reset();
+    mft_.Reset();
+    dxgi_manager_.Reset();
+    candidate->ShutdownObject();
+    return false;
+}
+
+bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, std::string& error_out) {
     Microsoft::WRL::ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(mft_->GetAttributes(&attrs))) {
         UINT32 async_flag = 0;
@@ -171,53 +150,62 @@ bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, const EncoderConfi
         }
     }
 
-    // Bind D3D11 device manager for zero-copy GPU NV12 input
-    HRESULT hr = S_OK;
-    if (d3d11_device) {
-        UINT reset_token = 0;
-        hr = MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_);
-        if (SUCCEEDED(hr)) {
-            hr = dxgi_manager_->ResetDevice(d3d11_device, reset_token);
-        }
-        if (SUCCEEDED(hr)) {
-            hr = mft_->ProcessMessage(
-                MFT_MESSAGE_SET_D3D_MANAGER,
-                reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get())
-            );
-        }
-        if (FAILED(hr)) {
-            error_out = std::format("MFT_MESSAGE_SET_D3D_MANAGER failed (0x{:08X})", static_cast<uint32_t>(hr));
-            return false;
-        }
-    }
+    if (d3d11_device && !share_device(d3d11_device, error_out)) return false;
+    set_low_latency();
+    return set_types(error_out) && start_streaming(error_out);
+}
 
-    // Configure low-latency encoding parameters via ICodecAPI before setting media types
+// Zero-copy NV12 input: the encoder reads the textures straight from our device.
+bool MfH264Encoder::share_device(ID3D11Device* d3d11_device, std::string& error_out) {
+    UINT reset_token = 0;
+    HRESULT hr = MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager_);
+    if (SUCCEEDED(hr)) {
+        hr = dxgi_manager_->ResetDevice(d3d11_device, reset_token);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = mft_->ProcessMessage(
+            MFT_MESSAGE_SET_D3D_MANAGER,
+            reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get())
+        );
+    }
+    if (FAILED(hr)) {
+        error_out = std::format("MFT_MESSAGE_SET_D3D_MANAGER failed (0x{:08X})", static_cast<uint32_t>(hr));
+        return false;
+    }
+    return true;
+}
+
+// Must run before the media types are set.
+void MfH264Encoder::set_low_latency() {
     Microsoft::WRL::ComPtr<ICodecAPI> codec_api;
     if (SUCCEEDED(mft_.As(&codec_api))) {
         set_codec_bool(codec_api.Get(), CODECAPI_AVLowLatencyMode, TRUE);
         set_codec_u32(codec_api.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
-        set_codec_u32(codec_api.Get(), CODECAPI_AVEncCommonMeanBitRate, cfg.bitrate_bps);
-        set_codec_u32(codec_api.Get(), CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(cfg.fps) * 10);
-        set_codec_u32(codec_api.Get(), CODECAPI_AVEncCommonBufferSize, (cfg.bitrate_bps / 8) / cfg.fps);
+        set_codec_u32(codec_api.Get(), CODECAPI_AVEncCommonMeanBitRate, cfg_.bitrate_bps);
+        set_codec_u32(codec_api.Get(), CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(cfg_.fps) * 10);
+        set_codec_u32(codec_api.Get(), CODECAPI_AVEncCommonBufferSize, (cfg_.bitrate_bps / 8) / cfg_.fps);
         set_codec_u32(codec_api.Get(), CODECAPI_AVEncNumWorkerThreads, 0);
-        if (cfg.codec == VideoCodec::H264) {
+        if (cfg_.codec == VideoCodec::H264) {
             set_codec_bool(codec_api.Get(), CODECAPI_AVEncH264CABACEnable, TRUE);
         }
         set_codec_u32(codec_api.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         set_codec_u32(codec_api.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0); // max speed
     }
 
-    // 1. Set Output Type (H.264 / HEVC) FIRST
-    const bool is_hevc = (cfg.codec == VideoCodec::Hevc);
+}
+
+// The output type goes first: the encoder only accepts an input type once it knows what it has to produce.
+bool MfH264Encoder::set_types(std::string& error_out) {
+    const bool is_hevc = (cfg_.codec == VideoCodec::Hevc);
     Microsoft::WRL::ComPtr<IMFMediaType> out_type;
-    hr = MFCreateMediaType(&out_type);
+    HRESULT hr = MFCreateMediaType(&out_type);
     if (FAILED(hr)) {
         error_out = "MFCreateMediaType (output) failed";
         return false;
     }
     out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     out_type->SetGUID(MF_MT_SUBTYPE, is_hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
-    out_type->SetUINT32(MF_MT_AVG_BITRATE, cfg.bitrate_bps);
+    out_type->SetUINT32(MF_MT_AVG_BITRATE, cfg_.bitrate_bps);
     out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
     out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
@@ -226,8 +214,8 @@ bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, const EncoderConfi
     if (!is_hevc) {
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
     }
-    MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, cfg.width, cfg.height);
-    MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, cfg.fps, 1);
+    MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, cfg_.width, cfg_.height);
+    MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, cfg_.fps, 1);
     MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
     hr = mft_->SetOutputType(0, out_type.Get(), 0);
@@ -237,7 +225,6 @@ bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, const EncoderConfi
         return false;
     }
 
-    // 2. Set Input Type (NV12)
     Microsoft::WRL::ComPtr<IMFMediaType> in_type;
     hr = MFCreateMediaType(&in_type);
     if (FAILED(hr)) {
@@ -251,8 +238,8 @@ bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, const EncoderConfi
     in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
     in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
     in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-    MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, cfg.width, cfg.height);
-    MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, cfg.fps, 1);
+    MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, cfg_.width, cfg_.height);
+    MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, cfg_.fps, 1);
     MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
     hr = mft_->SetInputType(0, in_type.Get(), 0);
@@ -261,7 +248,11 @@ bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, const EncoderConfi
         return false;
     }
 
-    output_buf_size_ = static_cast<DWORD>(cfg.width) * static_cast<DWORD>(cfg.height);
+    return true;
+}
+
+bool MfH264Encoder::start_streaming(std::string& error_out) {
+    output_buf_size_ = static_cast<DWORD>(cfg_.width) * static_cast<DWORD>(cfg_.height);
     MFT_OUTPUT_STREAM_INFO stream_info{};
     if (SUCCEEDED(mft_->GetOutputStreamInfo(0, &stream_info))) {
         mft_provides_samples_ =
@@ -271,7 +262,7 @@ bool MfH264Encoder::configure_mft(ID3D11Device* d3d11_device, const EncoderConfi
         }
     }
 
-    hr = mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    HRESULT hr = mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr)) {
         error_out = std::format("BEGIN_STREAMING failed (0x{:08X})", static_cast<uint32_t>(hr));
         return false;
@@ -294,107 +285,60 @@ void MfH264Encoder::request_keyframe() {
     }
 }
 
-bool MfH264Encoder::drain_one_output(std::vector<uint8_t>& out_access_unit, bool& is_keyframe) {
+// One buffer for every frame: asking for a couple of megabytes 60 times a second is slow.
+bool MfH264Encoder::prepare_output() {
+    if (mft_provides_samples_) return true;
+    if (output_sample_) return SUCCEEDED(output_buffer_->SetCurrentLength(0));
+    Microsoft::WRL::ComPtr<IMFSample> sample;
+    if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer(output_buf_size_, &output_buffer_)) ||
+        FAILED(sample->AddBuffer(output_buffer_.Get()))) {
+        return false;
+    }
+    output_sample_ = sample;
+    return true;
+}
+
+HRESULT MfH264Encoder::process_output(Microsoft::WRL::ComPtr<IMFSample>& sample) {
+    if (!prepare_output()) return E_OUTOFMEMORY;
     MFT_OUTPUT_DATA_BUFFER out_buf{};
-    out_buf.dwStreamID = 0;
-
-    Microsoft::WRL::ComPtr<IMFSample> local_sample;
-    if (!mft_provides_samples_) {
-        if (FAILED(MFCreateSample(&local_sample))) return false;
-        Microsoft::WRL::ComPtr<IMFMediaBuffer> mem_buf;
-        if (FAILED(MFCreateMemoryBuffer(output_buf_size_, &mem_buf))) return false;
-        local_sample->AddBuffer(mem_buf.Get());
-        out_buf.pSample = local_sample.Get();
-    }
-
+    if (!mft_provides_samples_) out_buf.pSample = output_sample_.Get();
     DWORD status = 0;
-    HRESULT hr = mft_->ProcessOutput(0, 1, &out_buf, &status);
-    if (out_buf.pEvents) {
-        out_buf.pEvents->Release();
-        out_buf.pEvents = nullptr;
+    const HRESULT hr = mft_->ProcessOutput(0, 1, &out_buf, &status);
+    if (out_buf.pEvents) out_buf.pEvents->Release();
+    if (mft_provides_samples_) {
+        sample.Attach(out_buf.pSample); // ours to release
+    } else {
+        sample = output_sample_;
     }
+    return hr;
+}
 
+bool MfH264Encoder::drain_one_output(std::vector<uint8_t>& out_access_unit, bool& is_keyframe) {
+    Microsoft::WRL::ComPtr<IMFSample> sample;
+    HRESULT hr = process_output(sample);
     if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-        // Re-negotiate output type and retry ProcessOutput immediately so we don't drop the first IDR.
+        // Re-negotiate the output type and retry at once, so the first IDR is not dropped.
         Microsoft::WRL::ComPtr<IMFMediaType> new_type;
-        if (SUCCEEDED(mft_->GetOutputAvailableType(0, 0, &new_type)) &&
-            SUCCEEDED(mft_->SetOutputType(0, new_type.Get(), 0))) {
-            out_buf = {};
-            out_buf.dwStreamID = 0;
-            if (!mft_provides_samples_) out_buf.pSample = local_sample.Get();
-            status = 0;
-            hr = mft_->ProcessOutput(0, 1, &out_buf, &status);
-            if (out_buf.pEvents) {
-                out_buf.pEvents->Release();
-                out_buf.pEvents = nullptr;
-            }
-        } else {
+        if (FAILED(mft_->GetOutputAvailableType(0, 0, &new_type)) || FAILED(mft_->SetOutputType(0, new_type.Get(), 0))) {
             return false;
         }
+        hr = process_output(sample);
     }
-
-    if (FAILED(hr) || !out_buf.pSample) {
-        return false;
-    }
-
-    Microsoft::WRL::ComPtr<IMFSample> sample;
-    if (mft_provides_samples_) {
-        sample.Attach(out_buf.pSample);
-    } else {
-        sample = local_sample;
-    }
-
-    is_keyframe = (MFGetAttributeUINT32(sample.Get(), MFSampleExtension_CleanPoint, 0) != 0);
+    if (FAILED(hr) || !sample) return false;
 
     Microsoft::WRL::ComPtr<IMFMediaBuffer> contiguous;
-    hr = sample->ConvertToContiguousBuffer(&contiguous);
-    if (FAILED(hr)) {
-        return false;
-    }
-
+    if (FAILED(sample->ConvertToContiguousBuffer(&contiguous))) return false;
     BYTE* data = nullptr;
-    DWORD max_len = 0;
-    DWORD cur_len = 0;
-    if (FAILED(contiguous->Lock(&data, &max_len, &cur_len))) return false;
-    if (cur_len == 0) {
-        contiguous->Unlock();
-        return false;
-    }
-    {
-        out_access_unit.resize(cur_len);
-        std::memcpy(out_access_unit.data(), data, cur_len);
-        contiguous->Unlock();
+    DWORD len = 0;
+    if (FAILED(contiguous->Lock(&data, nullptr, &len))) return false;
+    out_access_unit.assign(data, data + len);
+    contiguous->Unlock();
+    if (len == 0) return false;
 
-        if (!is_keyframe && cur_len >= 5) {
-            for (DWORD i = 0; i + 4 <= cur_len; ++i) {
-                size_t sc_len = 0;
-                if (out_access_unit[i] == 0x00 && out_access_unit[i + 1] == 0x00) {
-                    if (out_access_unit[i + 2] == 0x01) {
-                        sc_len = 3;
-                    } else if (i + 4 < cur_len && out_access_unit[i + 2] == 0x00 && out_access_unit[i + 3] == 0x01) {
-                        sc_len = 4;
-                    }
-                }
-                if (sc_len > 0 && i + sc_len < cur_len) {
-                    const uint8_t hdr_byte = out_access_unit[i + sc_len];
-                    if (cfg_.codec == VideoCodec::Hevc) {
-                        const uint8_t nal_type = (hdr_byte >> 1) & 0x3F;
-                        if (nal_type == 19 || nal_type == 20 || nal_type == 32) {
-                            is_keyframe = true;
-                            break;
-                        }
-                    } else {
-                        const uint8_t nal_type = hdr_byte & 0x1F;
-                        if (nal_type == 5 || nal_type == 7) {
-                            is_keyframe = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        return true;
-    }
+    // Not every encoder marks its key frames.
+    is_keyframe = MFGetAttributeUINT32(sample.Get(), MFSampleExtension_CleanPoint, 0) != 0 ||
+                  starts_picture(out_access_unit, cfg_.codec == VideoCodec::Hevc);
+    return true;
 }
 
 bool MfH264Encoder::set_bitrate(uint32_t bps) {
@@ -418,7 +362,7 @@ bool MfH264Encoder::wait_event(MediaEventType& type, int timeout_ms) {
         }
         if (hr != MF_E_NO_EVENTS_AVAILABLE) return false;
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::microseconds(250));
+        wait_.sleep(std::chrono::microseconds(250));
     }
 }
 

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <chrono>
 #include <string>
 #include <utility>
 
@@ -96,6 +97,17 @@ inline bool recv_all(SOCKET sock, std::span<uint8_t> data) noexcept {
         total += static_cast<size_t>(recvd);
     }
     return true;
+}
+
+// Waits for data in short slices, so stop() is not blocked: 1 = readable, 0 = timed out, -1 = error.
+inline int wait_readable(SOCKET s, std::chrono::milliseconds slice) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    timeval tv{};
+    tv.tv_usec = static_cast<long>(std::chrono::microseconds(slice).count());
+    const int sel = select(0, &rfds, nullptr, nullptr, &tv);
+    return sel > 0 ? 1 : sel;
 }
 
 inline std::string get_local_hostname() {

@@ -79,6 +79,58 @@ std::vector<InterfaceBroadcast> collect_interface_broadcasts(uint16_t port) {
     return targets;
 }
 
+struct BoundSender {
+    UniqueSocket sock;
+    InterfaceBroadcast info;
+};
+
+// One socket per network, tied to its address: otherwise Windows announces only through the main one.
+std::vector<BoundSender> open_senders(uint16_t port) {
+    std::vector<BoundSender> out;
+    for (const auto& target : collect_interface_broadcasts(port)) {
+        UniqueSocket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+        if (!s) continue;
+        const BOOL broadcast = TRUE;
+        if (setsockopt(s.get(), SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast), sizeof(broadcast)) != 0 ||
+            bind(s.get(), reinterpret_cast<const sockaddr*>(&target.local_addr), sizeof(target.local_addr)) != 0) {
+            continue;
+        }
+        out.push_back(BoundSender{std::move(s), target});
+    }
+    return out;
+}
+
+// Answers the tablets that ask a known PC directly, on networks that drop the announcements.
+UniqueSocket open_responder(uint16_t port) {
+    UniqueSocket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    if (!s) return s;
+    const BOOL reuse = TRUE;
+    setsockopt(s.get(), SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(s.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::cerr << std::format("[discovery] Warning: could not bind responder on UDP :{}\n", port);
+        s.reset();
+    }
+    return s;
+}
+
+void send_text(SOCKET s, const std::string& text, const sockaddr_in& to) {
+    sendto(s, text.data(), static_cast<int>(text.size()), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+}
+
+void answer_ping(SOCKET s, const std::string& announcement) {
+    std::array<char, 256> buf{};
+    sockaddr_in peer{};
+    int peer_len = sizeof(peer);
+    const int n = recvfrom(s, buf.data(), static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+    if (n > 0 && std::string_view(buf.data(), static_cast<size_t>(n)).starts_with("SIDEGLASS_PING")) {
+        send_text(s, announcement, peer);
+    }
+}
+
 } // namespace
 
 DiscoveryBeacon::DiscoveryBeacon(DiscoveryInfo info)
@@ -88,130 +140,35 @@ DiscoveryBeacon::DiscoveryBeacon(DiscoveryInfo info)
 DiscoveryBeacon::~DiscoveryBeacon() = default;
 
 void DiscoveryBeacon::run(std::stop_token st) {
-    struct BoundSender {
-        UniqueSocket sock;
-        InterfaceBroadcast info;
-    };
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kTick = std::chrono::milliseconds(150);
 
-    auto build_senders = [&]() {
-        const auto targets = collect_interface_broadcasts(info_.discovery_port);
-        std::vector<BoundSender> out;
-        out.reserve(targets.size());
-        for (const auto& t : targets) {
-            UniqueSocket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
-            if (!s) continue;
-            const BOOL broadcast = TRUE;
-            if (setsockopt(s.get(), SOL_SOCKET, SO_BROADCAST,
-                           reinterpret_cast<const char*>(&broadcast), sizeof(broadcast)) != 0) {
-                continue;
-            }
-            if (bind(s.get(), reinterpret_cast<const sockaddr*>(&t.local_addr), sizeof(t.local_addr)) != 0) {
-                continue;
-            }
-            out.push_back(BoundSender{std::move(s), t});
-        }
-        return out;
-    };
+    auto senders = open_senders(info_.discovery_port);
+    const UniqueSocket responder = open_responder(info_.discovery_port);
+    const std::string announcement =
+        std::format("SIDEGLASS|{}|{}|{}|{}|{}|{}|{}", kProtocolVersion, info_.hostname, info_.stream_port, info_.width,
+                    info_.height, info_.fps, info_.key_id);
 
-    std::vector<BoundSender> senders = build_senders();
+    std::cout << std::format("[discovery] Active on UDP :{} ({} broadcast interface(s) + unicast responder) -> \"{}\"\n",
+                             info_.discovery_port, senders.size(), announcement);
+    for (const auto& s : senders) std::cout << std::format("  -> {} => {}\n", s.info.local_ip, s.info.broadcast_ip);
 
-    // Listener socket on UDP :55100 to answer unicast "SIDEGLASS_PING" probes
-    UniqueSocket responder(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
-    if (responder) {
-        const BOOL reuse = TRUE;
-        setsockopt(responder.get(), SOL_SOCKET, SO_REUSEADDR,
-                   reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-        sockaddr_in listen_addr{};
-        listen_addr.sin_family = AF_INET;
-        listen_addr.sin_port = htons(info_.discovery_port);
-        listen_addr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(responder.get(), reinterpret_cast<const sockaddr*>(&listen_addr), sizeof(listen_addr)) != 0) {
-            std::cerr << std::format("[discovery] Warning: could not bind responder on UDP :{}\n",
-                                     info_.discovery_port);
-            responder.reset();
-        }
-    }
-
-    const std::string payload = std::format(
-        "SIDEGLASS|{}|{}|{}|{}|{}|{}|{}",
-        kProtocolVersion,
-        info_.hostname,
-        info_.stream_port,
-        info_.width,
-        info_.height,
-        info_.fps,
-        info_.key_id
-    );
-
-    std::cout << std::format(
-        "[discovery] Active on UDP :{} ({} broadcast interface(s) + unicast responder) -> \"{}\"\n",
-        info_.discovery_port, senders.size(), payload
-    );
-    for (const auto& s : senders) {
-        std::cout << std::format("  -> {} => {}\n", s.info.local_ip, s.info.broadcast_ip);
-    }
-
-    auto last_broadcast = std::chrono::steady_clock::now() - std::chrono::seconds(10);
-    auto last_rescan = std::chrono::steady_clock::now();
-    std::array<char, 256> recv_buf{};
-
+    auto next_broadcast = Clock::now();
+    auto last_rescan = Clock::now();
     while (!st.stop_requested()) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - last_rescan >= std::chrono::seconds(15) ||
-            (senders.empty() && now - last_rescan >= std::chrono::seconds(3))) {
-            senders = build_senders();
+        const auto now = Clock::now();
+        if (now - last_rescan >= (senders.empty() ? std::chrono::seconds(3) : std::chrono::seconds(15))) {
+            senders = open_senders(info_.discovery_port);
             last_rescan = now;
         }
-        if (now - last_broadcast >= std::chrono::milliseconds(1500)) {
-            for (const auto& s : senders) {
-                sendto(
-                    s.sock.get(),
-                    payload.data(),
-                    static_cast<int>(payload.size()),
-                    0,
-                    reinterpret_cast<const sockaddr*>(&s.info.broadcast_addr),
-                    sizeof(s.info.broadcast_addr)
-                );
-            }
-            last_broadcast = now;
+        if (now >= next_broadcast) {
+            for (const auto& s : senders) send_text(s.sock.get(), announcement, s.info.broadcast_addr);
+            next_broadcast = now + std::chrono::milliseconds(1500);
         }
-
-        if (responder) {
-            fd_set read_fds;
-            FD_ZERO(&read_fds);
-            FD_SET(responder.get(), &read_fds);
-
-            timeval tv{};
-            tv.tv_sec = 0;
-            tv.tv_usec = 150000; // 150ms
-
-            if (select(0, &read_fds, nullptr, nullptr, &tv) > 0) {
-                sockaddr_in peer{};
-                int peer_len = sizeof(peer);
-                const int n = recvfrom(
-                    responder.get(),
-                    recv_buf.data(),
-                    static_cast<int>(recv_buf.size()),
-                    0,
-                    reinterpret_cast<sockaddr*>(&peer),
-                    &peer_len
-                );
-                if (n > 0) {
-                    const std::string_view msg(recv_buf.data(), static_cast<size_t>(n));
-                    if (msg.starts_with("SIDEGLASS_PING")) {
-                        sendto(
-                            responder.get(),
-                            payload.data(),
-                            static_cast<int>(payload.size()),
-                            0,
-                            reinterpret_cast<const sockaddr*>(&peer),
-                            peer_len
-                        );
-                    }
-                }
-            }
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        if (!responder) {
+            std::this_thread::sleep_for(kTick);
+        } else if (wait_readable(responder.get(), kTick) > 0) {
+            answer_ping(responder.get(), announcement);
         }
     }
 }

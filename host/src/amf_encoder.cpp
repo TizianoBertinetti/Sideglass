@@ -103,104 +103,10 @@ bool AmfH264Encoder::init(ID3D11Device* device, const EncoderConfig& cfg, bool b
         return false;
     }
 
-    const amf_int64 vbv = static_cast<amf_int64>(cfg.bitrate_bps) / cfg.fps;
-
     if (is_hevc) {
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE,
-                              static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE,
-                              static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
-                              static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, static_cast<amf_int64>(1));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, AMFConstructSize(cfg.width, cfg.height));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, AMFConstructRate(cfg.fps, 1));
-
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
-                              static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, static_cast<amf_int64>(cfg.bitrate_bps));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, static_cast<amf_int64>(cfg.bitrate_bps));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INITIAL_VBV_BUFFER_FULLNESS, static_cast<amf_int64>(64));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, true);
-
-        if (cfg.intra_refresh) {
-            // Sin INTRA_REFRESH_NUM_CTBS_PER_SLOT: la placa lo acepta y no refresca nada (medido en Renoir,
-            // un cuadro dañado seguía igual 3 s después). La imagen se repara con un cuadro completo.
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, static_cast<amf_int64>(0));
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, static_cast<amf_int64>(0));
-        } else {
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, static_cast<amf_int64>(cfg.fps) * 10);
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, static_cast<amf_int64>(1));
-        }
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
-                              static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE, false);
-
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
-                              static_cast<amf_int64>(bgra_input ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
-                                                                : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
-                              static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
-                              static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
-                              static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
-                              static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
-                              static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, static_cast<amf_int64>(100));
+        configure_hevc(bgra_input);
     } else {
-        // USAGE must go first: it resets every other property to the preset defaults.
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_USAGE, static_cast<amf_int64>(AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_PROFILE, static_cast<amf_int64>(AMF_VIDEO_ENCODER_PROFILE_HIGH));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_PROFILE_LEVEL, static_cast<amf_int64>(51));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_QUALITY_PRESET, static_cast<amf_int64>(AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, static_cast<amf_int64>(0));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, static_cast<amf_int64>(1));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, AMFConstructSize(cfg.width, cfg.height));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_FRAMERATE, AMFConstructRate(cfg.fps, 1));
-
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
-                              static_cast<amf_int64>(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, static_cast<amf_int64>(cfg.bitrate_bps));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, static_cast<amf_int64>(cfg.bitrate_bps));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_INITIAL_VBV_BUFFER_FULLNESS, static_cast<amf_int64>(64));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_ENFORCE_HRD, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_ENABLE_VBAQ, true);
-
-        if (cfg.intra_refresh) {
-            const amf_int64 total_mbs = ((cfg.width + 15) / 16) * ((cfg.height + 15) / 16);
-            const amf_int64 frames = std::max<amf_int64>(1, cfg.fps / 2);
-            intra_refresh_active_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT,
-                                                          (total_mbs + frames - 1) / frames) == AMF_OK;
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_IDR_PERIOD, static_cast<amf_int64>(0));
-        } else {
-            encoder_->SetProperty(AMF_VIDEO_ENCODER_IDR_PERIOD, static_cast<amf_int64>(cfg.fps) * 10);
-        }
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, static_cast<amf_int64>(0));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_DE_BLOCKING_FILTER, true);
-
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE,
-                              static_cast<amf_int64>(bgra_input ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
-                                                                : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC, static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES, static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, false);
-        encoder_->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, static_cast<amf_int64>(100));
+        configure_avc(bgra_input);
     }
 
     input_format_ = bgra_input ? amf::AMF_SURFACE_BGRA : amf::AMF_SURFACE_NV12;
@@ -220,49 +126,117 @@ bool AmfH264Encoder::init(ID3D11Device* device, const EncoderConfig& cfg, bool b
     return true;
 }
 
-bool AmfH264Encoder::encode(ID3D11Texture2D* input, int64_t pts_100ns, bool force_idr,
-                            std::vector<uint8_t>& out, bool& is_idr) {
-    out.clear();
-    is_idr = false;
-    if (!encoder_ || !input) return false;
+void AmfH264Encoder::configure_hevc(bool bgra_input) {
+    const amf_int64 vbv = static_cast<amf_int64>(cfg_.bitrate_bps) / cfg_.fps;
+    set(AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY);
+    set(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN);
+    set(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED);
+    set(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
+    set(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, 1);
+    set(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, AMFConstructSize(cfg_.width, cfg_.height));
+    set(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, AMFConstructRate(cfg_.fps, 1));
 
-    const bool need_idr = force_idr || force_next_idr_;
+    set(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR);
+    set(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, cfg_.bitrate_bps);
+    set(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, cfg_.bitrate_bps);
+    set(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbv);
+    set(AMF_VIDEO_ENCODER_HEVC_INITIAL_VBV_BUFFER_FULLNESS, 64);
+    set(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
+    set(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
+    set(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, false);
+    set(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, true);
 
+    if (cfg_.intra_refresh) {
+        // Sin INTRA_REFRESH_NUM_CTBS_PER_SLOT: la placa lo acepta y no refresca nada (medido en Renoir,
+        // un cuadro dañado seguía igual 3 s después). La imagen se repara con un cuadro completo.
+        set(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, 0);
+        set(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, 0);
+    } else {
+        set(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, cfg_.fps * 10);
+        set(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, 1);
+    }
+    set(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE, AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED);
+    set(AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE, false);
+
+    set(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE, bgra_input ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709 : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+    set(AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    set(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+    set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+    set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+    set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR, false);
+    set(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 100);
+}
+
+void AmfH264Encoder::configure_avc(bool bgra_input) {
+    const amf_int64 vbv = static_cast<amf_int64>(cfg_.bitrate_bps) / cfg_.fps;
+    // USAGE must go first: it resets every other property to the preset defaults.
+    set(AMF_VIDEO_ENCODER_USAGE, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);
+    set(AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_HIGH);
+    set(AMF_VIDEO_ENCODER_PROFILE_LEVEL, 51);
+    set(AMF_VIDEO_ENCODER_QUALITY_PRESET, AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED);
+    set(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
+    set(AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0);
+    set(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 1);
+    set(AMF_VIDEO_ENCODER_FRAMESIZE, AMFConstructSize(cfg_.width, cfg_.height));
+    set(AMF_VIDEO_ENCODER_FRAMERATE, AMFConstructRate(cfg_.fps, 1));
+
+    set(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR);
+    set(AMF_VIDEO_ENCODER_TARGET_BITRATE, cfg_.bitrate_bps);
+    set(AMF_VIDEO_ENCODER_PEAK_BITRATE, cfg_.bitrate_bps);
+    set(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv);
+    set(AMF_VIDEO_ENCODER_INITIAL_VBV_BUFFER_FULLNESS, 64);
+    set(AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
+    set(AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, false);
+    set(AMF_VIDEO_ENCODER_ENFORCE_HRD, false);
+    set(AMF_VIDEO_ENCODER_ENABLE_VBAQ, true);
+
+    if (cfg_.intra_refresh) {
+        const amf_int64 total_mbs = ((cfg_.width + 15) / 16) * ((cfg_.height + 15) / 16);
+        const amf_int64 frames = std::max<amf_int64>(1, cfg_.fps / 2);
+        intra_refresh_active_ = encoder_->SetProperty(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT, (total_mbs + frames - 1) / frames) == AMF_OK;
+        set(AMF_VIDEO_ENCODER_IDR_PERIOD, 0);
+    } else {
+        set(AMF_VIDEO_ENCODER_IDR_PERIOD, cfg_.fps * 10);
+    }
+    set(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, 0);
+    set(AMF_VIDEO_ENCODER_DE_BLOCKING_FILTER, true);
+
+    set(AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE, bgra_input ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709 : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+    set(AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    set(AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+    set(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+    set(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    set(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+    set(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, false);
+    set(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 100);
+}
+
+// The surfaces of the few textures in rotation are reused, except for a key frame: its properties would stick.
+amf::AMFSurfacePtr AmfH264Encoder::surface_for(ID3D11Texture2D* input, bool key_frame) {
+    if (!key_frame) {
+        for (const auto& [texture, surface] : surface_cache_) {
+            if (texture == input) return surface;
+        }
+    }
     amf::AMFSurfacePtr surface;
-    if (!need_idr) {
-        for (const auto& entry : surface_cache_) {
-            if (entry.first == input) {
-                surface = entry.second;
-                break;
-            }
-        }
+    if (context_->CreateSurfaceFromDX11Native(input, &surface, nullptr) != AMF_OK) return nullptr;
+    if (!key_frame) {
+        if (surface_cache_.size() < 4) surface_cache_.emplace_back(input, surface);
+    } else if (cfg_.codec == VideoCodec::Hevc) {
+        surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE, static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR));
+        surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
+    } else {
+        surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, static_cast<amf_int64>(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR));
+        surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
+        surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
     }
-    AMF_RESULT r = AMF_OK;
-    if (!surface) {
-        r = context_->CreateSurfaceFromDX11Native(input, &surface, nullptr);
-        if (r != AMF_OK) return false;
-        if (!need_idr && surface_cache_.size() < 4) {
-            surface_cache_.emplace_back(input, surface);
-        }
-    }
-    surface->SetPts(pts_100ns);
-    surface->SetDuration(10'000'000LL / cfg_.fps);
+    return surface;
+}
 
-    const bool is_hevc = (cfg_.codec == VideoCodec::Hevc);
-    if (need_idr) {
-        if (is_hevc) {
-            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
-                                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR));
-            surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, true);
-        } else {
-            surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE,
-                                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR));
-            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true);
-            surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true);
-        }
-    }
-
-    for (int tries = 0; tries < 50; ++tries) {
+bool AmfH264Encoder::submit(const amf::AMFSurfacePtr& surface) {
+    AMF_RESULT r = AMF_INPUT_FULL;
+    for (int tries = 0; tries < 50 && r == AMF_INPUT_FULL; ++tries) {
         r = encoder_->SubmitInput(surface);
         if (r != AMF_INPUT_FULL) break;
         amf::AMFDataPtr stale;
@@ -270,16 +244,18 @@ bool AmfH264Encoder::encode(ID3D11Texture2D* input, int64_t pts_100ns, bool forc
             if (late_outputs_ > 0) --late_outputs_;
             force_next_idr_ = true; // discarded frame may have been a reference
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        wait_.sleep(std::chrono::microseconds(200));
     }
-    if (r != AMF_OK && r != AMF_NEED_MORE_INPUT) return false;
+    return r == AMF_OK || r == AMF_NEED_MORE_INPUT;
+}
 
-    amf::AMFDataPtr data;
+// The output of the frame just submitted, or null: then the stream restarts from a key frame.
+amf::AMFBufferPtr AmfH264Encoder::wait_output() {
     bool dropped_late = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     for (;;) {
         amf::AMFDataPtr got;
-        r = encoder_->QueryOutput(&got);
+        const AMF_RESULT r = encoder_->QueryOutput(&got);
         if (r == AMF_OK && got) {
             if (late_outputs_ > 0) {
                 // Output of an earlier frame we already gave up on (no B-frames: outputs come in order).
@@ -287,39 +263,48 @@ bool AmfH264Encoder::encode(ID3D11Texture2D* input, int64_t pts_100ns, bool forc
                 dropped_late = true;
                 continue;
             }
-            data = got;
-            break;
+            if (!dropped_late) return amf::AMFBufferPtr(got);
+            // This frame references the one we discarded: drop it too and restart from an IDR.
+            force_next_idr_ = true;
+            return nullptr;
         }
-        if (r != AMF_REPEAT && r != AMF_NEED_MORE_INPUT) return false;
-        if (std::chrono::steady_clock::now() >= deadline) break;
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        if (r != AMF_REPEAT && r != AMF_NEED_MORE_INPUT) return nullptr;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ++late_outputs_;
+            force_next_idr_ = true;
+            return nullptr;
+        }
+        wait_.sleep(std::chrono::microseconds(200));
     }
-    if (!data) {
-        ++late_outputs_;
-        force_next_idr_ = true;
-        return false;
-    }
-    if (dropped_late) {
-        // This frame references the one we discarded: drop it too and restart from an IDR.
-        force_next_idr_ = true;
-        return false;
-    }
+}
 
-    amf::AMFBufferPtr buffer(data);
+bool AmfH264Encoder::encode(ID3D11Texture2D* input, int64_t pts_100ns, bool force_idr,
+                            std::vector<uint8_t>& out, bool& is_idr) {
+    out.clear();
+    is_idr = false;
+    if (!encoder_ || !input) return false;
+
+    const bool need_idr = force_idr || force_next_idr_;
+    const auto surface = surface_for(input, need_idr);
+    if (!surface) return false;
+    surface->SetPts(pts_100ns);
+    surface->SetDuration(10'000'000LL / cfg_.fps);
+    if (!submit(surface)) return false;
+
+    const auto buffer = wait_output();
     if (!buffer) return false;
-
     const auto* bytes = static_cast<const uint8_t*>(buffer->GetNative());
     const size_t size = buffer->GetSize();
     if (!bytes || size == 0) return false;
     out.assign(bytes, bytes + size);
 
+    const bool is_hevc = (cfg_.codec == VideoCodec::Hevc);
     amf_int64 type = -1;
-    const bool type_known = is_hevc
-        ? buffer->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type) == AMF_OK
-        : buffer->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK;
+    const bool type_known =
+        buffer->GetProperty(is_hevc ? AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE : AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK;
     if (type_known) {
-        is_idr = is_hevc ? (type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR)
-                         : (type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR);
+        is_idr = type == (is_hevc ? static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR)
+                                  : static_cast<amf_int64>(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR));
     }
     // Only an IDR that actually came out satisfies the request (if the driver doesn't report the
     // type, trust the forced picture type so we don't emit IDRs forever).
